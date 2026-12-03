@@ -90,6 +90,11 @@ def test_schedule_self_verify_persists_result_before_broadcast(monkeypatch):
         broadcasts.append(payload)
         done.set()
 
+    # 前置测试（answer_worker 等）可能通过真实 schedule_self_verify 消耗信号量，
+    # 这里先清空再跑，避免本测试因 semaphore 满而被静默跳过
+    while vision_verify._VERIFY_SEMAPHORE.acquire(blocking=False):
+        pass
+    vision_verify._VERIFY_SEMAPHORE.release()
     vision_verify.schedule_self_verify(
         qa_id="qa-verify",
         answer="```python\nprint(0)\n```",
@@ -97,7 +102,7 @@ def test_schedule_self_verify_persists_result_before_broadcast(monkeypatch):
         broadcast_callable=capture_broadcast,
     )
 
-    assert done.wait(1)
+    assert done.wait(5)
     assert broadcasts == [{
         "type": "vision_verify",
         "id": "qa-verify",

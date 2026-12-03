@@ -18,7 +18,7 @@ from scripts.bench_prompt import (
 
 def test_bench_cases_has_30_balanced():
     cats = [c["category"] for c in BENCH_CASES]
-    assert len(BENCH_CASES) == 30
+    assert len(BENCH_CASES) == 34
     for cat in ("complete", "guessable", "smalltalk", "resume_deepdive", "followup"):
         assert cats.count(cat) == 6, f"{cat} should have 6 cases"
 

@@ -95,3 +95,52 @@ describe('OfferEditModal', () => {
     expect(screen.getByRole('button', { name: '保存' })).toBeEnabled()
   })
 })
+
+describe('OfferEditModal 表单不被父级刷新重置', () => {
+  it('父级换新对象但同一条记录时，正在填的内容不被覆盖', () => {
+    const { rerender } = render(
+      <OfferEditModal
+        open
+        application={application()}
+        offer={null}
+        onSave={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    )
+    const salary = screen.getByPlaceholderText('如 35k×16') as HTMLInputElement
+    fireEvent.change(salary, { target: { value: '40k×16' } })
+
+    // 列表刷新：application 是新建对象，id 没变
+    rerender(
+      <OfferEditModal
+        open
+        application={{ ...application(), updated_at: 1710000999 }}
+        offer={null}
+        onSave={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    )
+
+    expect((screen.getByPlaceholderText('如 35k×16') as HTMLInputElement).value).toBe('40k×16')
+  })
+
+  it('有改动时点 ✕ 先确认，取消则留在弹窗里', () => {
+    const onClose = vi.fn()
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    render(
+      <OfferEditModal
+        open
+        application={application()}
+        offer={null}
+        onSave={vi.fn()}
+        onClose={onClose}
+      />,
+    )
+    fireEvent.change(screen.getByPlaceholderText('如 35k×16'), { target: { value: '40k×16' } })
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }))
+
+    expect(confirmSpy).toHaveBeenCalled()
+    expect(onClose).not.toHaveBeenCalled()
+    confirmSpy.mockRestore()
+  })
+})

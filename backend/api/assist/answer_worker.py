@@ -9,18 +9,29 @@ from typing import Any, Callable, Optional
 
 from core.config import get_config
 from core.session import get_session, conversation_lock
-from services.stt import classify_followup, normalize_transcription_for_analysis
+from services.stt import (
+    classify_followup,
+    is_ack_only_answer,
+    normalize_transcription_for_analysis,
+)
+from services.storage.resume_history import ensure_active_resume_loaded
 from services.llm import (
     PROMPT_MODE_ASR_REALTIME,
     PROMPT_MODE_MANUAL_TEXT,
     PROMPT_MODE_SERVER_SCREEN,
     PROMPT_MODE_WRITTEN_EXAM,
+    PREV_ANSWER_FACT_RULE,
     PromptMode,
     build_system_prompt,
     chat_stream_single_model,
     create_answer_stream_sanitizer,
     get_token_stats,
+    LLMAuthError,
+    LLMConnectionError,
     LLMError,
+    LLMRateLimit,
+    LLMServerError,
+    LLMTimeout,
     postprocess_answer_for_mode,
 )
 from api.assist.scheduler import TaskPayload
@@ -64,6 +75,15 @@ def prompt_server_screen_code(language: str, region: str) -> str:
         "请尽量按以下顺序组织：题目理解、主方案代码、备选方案代码（1-2 个）、方案对比、思路与复杂度、测试用例设计。\n"
         "如果关键信息看不清，请明确说明缺失项，不要编造；可在合理假设下给出最小可执行方案。"
     )
+
+
+# 面试官说的是陈述（「我看你这个 QPS 不高」「这块的坑我听听」）时也成题。
+# 必须显式告诉模型这是陈述，否则它会把陈述当问句硬答，或者先复述原句再答
+# （「你说的是 X，那我回答…」），这两类都是最重的 AI 感。
+_STATEMENT_UTTERANCE_HINT = (
+    "（面试官这句是陈述/评价，没有明确提问。请顺着这句话里的技术点往下讲，"
+    "给出可接话的判断和支撑；不要反问，不要复述这句话本身。）\n"
+)
 
 
 def _normalize_task_images(image: Any) -> list[str]:
@@ -156,7 +176,7 @@ def _candidate_context_settings(cfg) -> tuple[bool, int, int, int]:
     )
     return (
         enabled,
-        max(0, min(2000, int(getattr(cfg, "candidate_context_wait_ms", 200) or 0))),
+        max(0, min(2000, int(getattr(cfg, "candidate_context_wait_ms", 0) or 0))),
         max(100, min(4000, int(getattr(cfg, "candidate_context_max_chars", 900) or 900))),
         max(1, min(100, int(getattr(cfg, "candidate_context_min_chars", 6) or 6))),
     )
@@ -261,20 +281,6 @@ def _candidate_background_topic_terms(text: str) -> set[str]:
     return terms
 
 
-def _candidate_background_matches_current_question(
-    question_text: str,
-    last_qa: Any,
-    actual_spoken_answer: str,
-) -> bool:
-    question_terms = _candidate_background_topic_terms(question_text)
-    if not question_terms:
-        return False
-    previous_terms = _candidate_background_topic_terms(
-        f"{getattr(last_qa, 'question', '')} {actual_spoken_answer}"
-    )
-    return bool(question_terms & previous_terms)
-
-
 _FOLLOWUP_BRIDGE_PREFIXES = (
     "那",
     "那么",
@@ -333,73 +339,6 @@ _FOLLOWUP_BRIDGE_PHRASES = (
     "continue",
 )
 
-_RESUME_CONTEXT_CUES = (
-    "简历",
-    "实习",
-    "项目经历",
-    "项目经验",
-    "实习经历",
-    "工作经历",
-    "过往经历",
-    "个人经历",
-    "你的经历",
-    "你过去经历",
-    "自我介绍",
-    "介绍一下自己",
-    "介绍下自己",
-    "介绍你自己",
-    "介绍一下你自己",
-    "简单介绍",
-    "先介绍一下",
-    "先做个介绍",
-    "先做个自我介绍",
-    "说说你自己",
-    "聊聊你自己",
-    "你做过",
-    "你之前做",
-    "你负责",
-    "你们当时",
-    "上一家公司",
-    "项目里",
-    "项目中",
-    "项目上",
-    "你的项目",
-    "你们项目",
-    "你在项目",
-    "做过的项目",
-    "负责的项目",
-    "参与的项目",
-    "最近的项目",
-    "讲讲项目",
-    "说说项目",
-    "resume",
-    "cv",
-    "tell me about yourself",
-    "introduce yourself",
-    "introduce yourself briefly",
-    "quick introduction",
-    "brief introduction",
-    "walk me through your resume",
-    "walk me through your cv",
-    "walk me through your background",
-    "walk through your resume",
-    "walk through your background",
-    "share your background",
-    "about your background",
-    "my background",
-    "your background",
-    "my experience",
-    "your experience",
-    "my project",
-    "your project",
-    "previous project",
-    "project experience",
-    "internship",
-    "work experience",
-    "previous company",
-    "what you built",
-    "what you worked on",
-)
 _RESUME_CONTEXT_NEGATIONS = (
     "不要结合项目",
     "不结合项目",
@@ -531,15 +470,6 @@ def _followup_needs_bridge(question_text: str) -> bool:
     return False
 
 
-def _question_explicitly_requests_resume_context(question_text: str) -> bool:
-    normalized = normalize_transcription_for_analysis(question_text)
-    if not normalized:
-        return False
-    normalized_lc = normalized.lower()
-    if _contains_resume_context_negation(normalized_lc):
-        return False
-    return any(phrase in normalized_lc for phrase in _RESUME_CONTEXT_CUES)
-
 
 def _question_rejects_resume_context(question_text: str) -> bool:
     normalized = normalize_transcription_for_analysis(question_text)
@@ -556,15 +486,20 @@ def _should_include_resume_context(
     is_followup: bool = False,
     followup_needs_bridge: bool = False,
 ) -> bool:
+    """简历上下文默认随 prompt 提供（截断 1800 字，成本可控）。
+
+    "这题跟简历有没有关"的决策交给模型按 _RESUME_TWO_MODE_RULE 自行判断——
+    cue 正则会漏判口语化指涉（2026-11-04 实战：面试官问"你在虾皮做的挺久"，
+    cue 表没有公司名 → 简历未注入 → 模型误称"没有虾皮经历"）。
+    唯一硬短路：用户明确说不要结合项目/简历。
+    """
+    del prompt_mode, is_followup, followup_needs_bridge
+    # 否决约束继承：上一问明确"不要结合项目"，短追问也保持关闭
     if _question_rejects_resume_context(question_text):
         return False
-    if prompt_mode != PROMPT_MODE_ASR_REALTIME:
-        return True
-    if _question_explicitly_requests_resume_context(question_text):
-        return True
-    if not is_followup or not last_qa or not followup_needs_bridge:
+    if last_qa is not None and _question_rejects_resume_context(getattr(last_qa, "question", "")):
         return False
-    return _question_explicitly_requests_resume_context(getattr(last_qa, "question", ""))
+    return True
 
 
 def _empty_history_stats(profile: str) -> dict[str, Any]:
@@ -633,7 +568,7 @@ def _max_tokens_for_prompt(
         cap = (
             int(getattr(cfg, "assist_realtime_high_churn_max_tokens", 420) or 420)
             if high_churn_short_answer
-            else int(getattr(cfg, "assist_realtime_max_tokens", 900) or 900)
+            else int(getattr(cfg, "assist_realtime_max_tokens", 2200) or 2200)
         )
         return max(1, min(base_limit, cap))
     return base_limit
@@ -696,6 +631,15 @@ def process_question_parallel(
 
     # Prefer the dispatch-time snapshot.  Falling back to get_config keeps
     # this worker usable from older callers/tests that invoke it directly.
+    # 简历加载失败不得中断答题：调用方 _run_answer_worker 只有 finally 没有 except，
+    # 异常一旦逃逸，seq 既不落库也不 mark_seq_skipped，_next_commit_seq 会永久卡死。
+    # 因此这里吞掉异常（仅记 warning），继续走正常 / 降级路径，由后续分支负责 seq 前进。
+    try:
+        ensure_active_resume_loaded()
+    except Exception as exc:  # noqa: BLE001
+        deps.error_logger.warning(
+            "ACTIVE_RESUME_LOAD_FAILED id=%s seq=%d: %s", qa_id, seq, exc
+        )
     cfg = deps.config_snapshot if deps.config_snapshot is not None else get_config()
     model_cfg = deps.model_cfg_snapshot
     if model_cfg is None and (model_idx < 0 or model_idx >= len(cfg.models)):
@@ -757,15 +701,21 @@ def process_question_parallel(
             kb_degraded = True
 
     images = _normalize_task_images(image)
+    # 只改喂给模型的那份题干，DB / 日志 / 提词框展示仍是面试官原话。
+    question_for_llm = (
+        _STATEMENT_UTTERANCE_HINT + question_text
+        if meta.get("utterance_is_statement")
+        else question_text
+    )
 
     if images:
         user_for_llm: Any = [
-            {"type": "text", "text": question_text},
+            {"type": "text", "text": question_for_llm},
         ]
         for data_url in images:
             user_for_llm.append({"type": "image_url", "image_url": {"url": data_url}})
     else:
-        user_for_llm = question_text
+        user_for_llm = question_for_llm
 
     with conversation_lock:
         session_ref = get_session()
@@ -823,61 +773,64 @@ def process_question_parallel(
         and _supports_candidate_context_source(source, meta)
         and classify_followup(question_text, last_qa.question, actual_spoken_answer or last_qa.answer[:500])
     ):
+        # 仅用于 ANSWER_START 日志观测；上下文装配不再按它分支——
+        # "是追问还是新题"交给模型结合 [上一轮问答] 自行判断（用户指令：
+        # 把决策更多的交给大模型，正则表会漏判口语化切题/回指）
         is_followup = True
         followup_needs_bridge = _followup_needs_bridge(question_text)
-        prev_answer_budget = 0
-        prev_answer_summary = ""
-        if followup_needs_bridge:
-            prev_answer_budget = max(160, min(280, candidate_max_chars // 3 if candidate_max_chars > 0 else 160))
-            prev_answer_summary = _context_excerpt(last_qa.answer, prev_answer_budget)
-        if not followup_needs_bridge:
-            user_for_llm = (
-                f"[追问上下文] 上一个问题：{last_qa.question}\n"
-                "当前追问已经自带比较完整的对象、条件和要问点。只把上一轮当作主题锚点，"
-                "不要重复上一轮助手建议答案，也不要硬套候选人上一轮项目细节、示例或量化结果。\n\n"
-                f"现在面试官追问：{question_text}"
-            )
-        elif not candidate_context_enabled:
-            user_for_llm = (
-                f"[追问上下文] 上一个问题：{last_qa.question}\n"
-                f"你上次回答的要点：{prev_answer_summary}\n\n"
-                f"现在面试官追问：{question_text}"
-            )
-        else:
-            actual_block = (
-                f"候选人麦克风转写（辅助参考，可能有识别误差）：{actual_spoken_answer[:candidate_max_chars]}\n"
-                if actual_spoken_answer
-                else "候选人麦克风转写：未启用或未捕获到；本轮按旧逻辑仅参考助手建议答案。\n"
-            )
-            user_for_llm = (
-                f"[追问上下文] 上一个问题：{last_qa.question}\n"
-                f"{actual_block}"
-                f"助手上一轮建议答案（参考候选人可能听到过的答题方向，不代表候选人照读）：{prev_answer_summary}\n"
-                "追问回答规则：以当前面试官追问和会议音频识别出的题意为主；"
-                "候选人麦克风转写用于理解上一轮回答大意，但不要当作逐字稿。"
-                "如果转写内容明显识别错、与当前追问冲突或不自然，请降权使用，不要强行套入。\n\n"
-                f"现在面试官追问：{question_text}"
-            )
-    elif (
-        should_use_candidate_context
-        and last_qa
-        and actual_spoken_answer
-        and _candidate_background_matches_current_question(question_text, last_qa, actual_spoken_answer)
-    ):
+    prev_answer_budget = max(160, min(280, candidate_max_chars // 3 if candidate_max_chars > 0 else 160))
+    prev_answer_summary = _context_excerpt(last_qa.answer, prev_answer_budget) if last_qa else ""
+
+    if not written_exam and not images and last_qa:
+        # 统一上一轮问答块：无论追问还是新题都提供，判断交给模型——
+        # 追问就接着深挖，新话题就独立作答（2026-11-04 实战：追问正则误判
+        # 会把新题接上错误锚点；中性框架让模型自己决定最稳）
+        actual_block = (
+            f"候选人麦克风转写（辅助参考，可能有识别误差）：{actual_spoken_answer[:candidate_max_chars]}\n"
+            if actual_spoken_answer
+            else ""
+        )
         user_for_llm = (
-            f"[候选人回答辅助背景] 上一个问题：{last_qa.question}\n"
-            f"候选人上一轮麦克风转写（可能有识别误差）：{actual_spoken_answer[:candidate_max_chars]}\n"
-            "使用规则：这段转写可帮助延续候选人上一轮回答的大意、项目线索和技术关键词；"
-            "以当前面试官问题为主，如果当前问题与上一轮无关，或转写明显不准，请忽略或弱化它。"
-            "不得假设候选人照读了助手上一轮建议答案，也不要把转写当成逐字事实。\n\n"
-            f"现在面试官问题：{question_text}"
+            f"[上一轮问答] 面试官上一问：{last_qa.question}\n"
+            f"你上次回答的要点：{prev_answer_summary}\n"
+            f"{actual_block}"
+            "使用规则：只把上一轮当作主题锚点——当前问题是追问就在同一主题上接着讲"
+            "（讲清技术思路和做法，不是给经历补细节），"
+            "是新话题就独立作答，不要硬套上一题的方向或细节，也不要重复上一轮已说过的内容（拆分题合并场景除外，见下）。"
+            "拆分题合并：实时转写常把一个问题拆成两段——若「现在面试官说」读起来像上一问的"
+            "后半句（省略主语、只补条件/维度/例子，如上一问「介绍一下调优思路」+本句"
+            "「主要是调框架还是调参数」），把上一问与本句合并成一道完整问题再作答，"
+            "本句的限定条件必须遵守，先前已答内容可精炼收编进新答案；"
+            "只有本句能独立成题时才当新题。"
+            + (
+                "候选人麦克风转写用于理解你上一轮回答的大意，明显识别错时降权使用，不要当作逐字稿。"
+                if actual_spoken_answer
+                else ""
+            )
+            + "\n"
+            + PREV_ANSWER_FACT_RULE
+            + "\n"
+            f"现在面试官说：{question_for_llm}"
         )
 
-    if prompt_mode == PROMPT_MODE_ASR_REALTIME and is_followup:
+    if prompt_mode == PROMPT_MODE_ASR_REALTIME and not images and last_qa:
+        # 上一轮问答已由统一块承载，ASR 历史清空避免重复注入。
+        # 必须与上面的统一块同条件（not images）：附图轮次统一块不注入，
+        # 若这里仍清空历史，会同时丢掉历史与上一轮问答上下文。
         base_messages = []
         history_stats = _empty_history_stats(
-            "asr_followup_bridge" if followup_needs_bridge else "asr_followup_anchor_only"
+            "asr_followup_bridge" if followup_needs_bridge else "asr_prev_anchor"
         )
+    elif prompt_mode == PROMPT_MODE_MANUAL_TEXT and last_qa and base_messages:
+        # manual 历史为 3 轮，统一块已含上一轮问答——截掉最后一条用户消息避免重复
+        try:
+            if last_qa.question in str(base_messages[-1].get("content", "")):
+                base_messages = base_messages[:-1]
+                if base_messages and base_messages[-1]["role"] == "assistant":
+                    base_messages = base_messages[:-1]
+                history_stats["history_messages"] = len(base_messages)
+        except Exception:
+            pass
 
     if written_followup_context:
         if isinstance(user_for_llm, list):
@@ -913,6 +866,8 @@ def process_question_parallel(
             is_followup=is_followup,
             followup_needs_bridge=followup_needs_bridge,
         ),
+        # 会话级 JD：面试结束后 session.clear() 会清掉，不会带到下一场
+        job_description=getattr(session_ref, "job_description", ""),
     )
 
     messages_for_llm = base_messages + [{"role": "user", "content": user_for_llm}]
@@ -1009,6 +964,10 @@ def process_question_parallel(
     first_token_mono: Optional[float] = None
     chunk_buffer: list[str] = []
     batch_size = 5
+    # 首包立即广播：攒满 5 个 chunk 再发，会把首字额外推迟一段网络往返，
+    # 体感上等同于"首 token 变慢"。面试场景首字速度优先于打包效率，
+    # 首包之后仍按 batch_size 聚包（否则每 token 一个 WS 帧，前端渲染压力大）。
+    first_chunk_sent = False
     try:
         # Precedence: one-shot meta override > written-exam screen think > model/global.
         if "override_think_mode" in meta and meta.get("override_think_mode") is not None:
@@ -1059,12 +1018,15 @@ def process_question_parallel(
                 clean_chunk = stream_sanitizer.push(chunk_text)
                 if clean_chunk:
                     chunk_buffer.append(clean_chunk)
-                    if len(chunk_buffer) >= batch_size:
+                    if not first_chunk_sent or len(chunk_buffer) >= batch_size:
                         _broadcast(
                             {"type": "answer_chunk", "id": qa_id, "chunk": "".join(chunk_buffer)}
                         )
                         chunk_buffer.clear()
-        if chunk_buffer:
+                        first_chunk_sent = True
+        # 取消瞬间残留的半截正文直接丢弃：否则用户会先看到半截答案，
+        # 紧接着又收到 answer_cancelled。abort 时残余由下方取消分支统一处理。
+        if chunk_buffer and not deps.abort_check():
             _broadcast({"type": "answer_chunk", "id": qa_id, "chunk": "".join(chunk_buffer)})
             chunk_buffer.clear()
     except Exception as exc:
@@ -1091,6 +1053,18 @@ def process_question_parallel(
             "stage": "generation",
             "message": message,
         })
+        # 回写模型失败：调度器据此在 TTL 内优先避让它，下一题自动切备用。
+        # 只有「换了模型就可能好」的失败才算模型侧：超时 / 鉴权 / 限流 / 5xx /
+        # 连接。上下文超长（换谁都一样）、参数错误、以及本函数自身抛出的异常
+        # （广播、分片清洗等）都不标，否则会把健康模型逐个拉黑 60s。
+        # 带上 model_cfg：标记会连同指纹存，配置改下标后不会误伤别的模型。
+        if isinstance(exc, (LLMTimeout, LLMAuthError, LLMRateLimit, LLMServerError, LLMConnectionError)):
+            try:
+                from api.assist.scheduler import note_model_failure
+
+                note_model_failure(model_idx, str(exc)[:160], model=model_cfg)
+            except Exception:  # noqa: BLE001 - 回写失败不能影响答题主流程
+                pass
         # The commit queue must advance past a failed generation, but the
         # failed answer itself must never be written as a successful QA pair.
         deps.mark_seq_skipped(seq)
@@ -1129,6 +1103,22 @@ def process_question_parallel(
                 "message": "模型未返回有效答案，请重试或更换模型。",
             }
         )
+        deps.mark_seq_skipped(seq)
+        return
+
+    if is_ack_only_answer(full_answer):
+        # 「在听呢，请继续」级回答：对面试零价值，落库或上屏都像系统在自言自语
+        # （20:11 那场就是回了这句，用户体感是「莫名其妙生成」）。
+        # 广播 answer_suppressed 让前端把已经流式打出来的那张卡整条撤掉；
+        # mark_seq_skipped 保证 commit 队列继续往前走，不会卡住后面的题。
+        deps.logger.info(
+            "ANSWER_ACK_ONLY_SUPPRESSED id=%s source=%s len=%d answer=%r",
+            qa_id,
+            source,
+            len(full_answer),
+            full_answer[:40],
+        )
+        _broadcast({"type": "answer_suppressed", "id": qa_id})
         deps.mark_seq_skipped(seq)
         return
 
@@ -1267,4 +1257,14 @@ def process_question_parallel(
                 "message": "答案保存失败",
             })
 
+    # 回写模型成功：清掉 note_model_failure 留下的冷却标记。
+    # 放在 flush_commit 之前，是因为「模型这次答成了」与「答案能否落库」是两件事：
+    # _commit 内部自己 catch 了所有异常（失败只广播 persistence 错误，不外抛），
+    # 落库失败并不代表模型不可用，不该让成功信号被持久化问题连带吞掉。
+    try:
+        from api.assist.scheduler import note_model_success
+
+        note_model_success(model_idx, model=model_cfg)
+    except Exception:  # noqa: BLE001
+        pass
     deps.flush_commit(seq, _commit)

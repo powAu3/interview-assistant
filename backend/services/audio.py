@@ -674,13 +674,32 @@ class AudioCapture:
 # ---------------------------------------------------------------------------
 
 class VADBuffer:
-    """Voice Activity Detection: accumulate speech, trigger after silence."""
+    """Voice Activity Detection: accumulate speech, trigger after silence.
+
+    能量门限可自适应底噪：门限 = max(silence_threshold, 底噪 × 10^(margin_db/20))，
+    底噪只跟踪「没进语音」的低能量帧，开口期间冻结（否则轻声句尾会被当成底噪
+    写进去、门限越抬越高，最后把句尾吃成静音）。
+
+    ⚠️ 与「CoverDrive 原版」的关键差异——上限看的是「听过的最轻声」而不是峰值：
+    提升后的门限不得超过近期最轻声的 speech_headroom_ratio（默认 0.8），
+    且还没听到过人声时一律不抬（没有安全边界）。
+    原因是我们 2026-11-20 那场的真实数据：loopback 采集电平只有 -34dBFS，
+    语音最轻一块 0.0201、噪声最响一块 0.0199（差 0.2dB），底噪≈0.0199。
+    按原版 6dB margin 会把门限抬到 0.0398 —— 比语音还高 6dB，等于整场听不到人说话。
+    有了上限后：嗓门正常时门限能抬起来压键盘声，信噪比不够时自动退回原阈值，
+    最坏情况与今天完全一致（不会更差）。
+    """
 
     def __init__(self, sample_rate: int = 16000, silence_threshold: float = 0.01,
                  silence_duration: float = 2.5, min_speech_duration: float = 0.5,
                  max_speech_duration: Optional[float] = None,
                  preroll_duration: float = 0.0,
-                 rollover_duration: float = 0.0):
+                 rollover_duration: float = 0.0,
+                 adaptive_threshold: bool = True,
+                 noise_margin_db: float = 6.0,
+                 active_threshold_ratio: float = 0.65,
+                 noise_floor_max: Optional[float] = None,
+                 speech_headroom_ratio: float = 0.8):
         self.sample_rate = sample_rate
         self.silence_threshold = silence_threshold
         self.silence_duration = silence_duration
@@ -692,6 +711,25 @@ class VADBuffer:
         )
         self.preroll_duration = max(0.0, float(preroll_duration or 0.0))
         self.rollover_duration = max(0.0, float(rollover_duration or 0.0))
+        self.adaptive_threshold = bool(adaptive_threshold)
+        self.noise_margin_ratio = 10.0 ** (max(0.0, float(noise_margin_db or 0.0)) / 20.0)
+        self.active_threshold_ratio = max(0.1, min(1.0, float(active_threshold_ratio or 0.65)))
+        # 底噪上限默认跟着阈值走（2 倍）：底噪比阈值还高时（会议室外放/风扇）
+        # 仍能跟踪到，但不会一路往上漂。
+        self.noise_floor_max = (
+            float(noise_floor_max)
+            if noise_floor_max is not None and float(noise_floor_max) > 0
+            else max(0.02, float(silence_threshold) * 2.0)
+        )
+        self.speech_headroom_ratio = max(0.1, min(1.0, float(speech_headroom_ratio or 0.8)))
+        # 底噪跨段保留（不随 _reset 清零）：环境底噪是设备/房间属性，不是单段状态。
+        self._noise_floor: Optional[float] = None
+        self._noise_alpha = 0.05
+        # 近期语音峰值：自适应门限的安全上限，同样跨段保留。
+        self._speech_peak: Optional[float] = None
+        self._last_speech_peak: Optional[float] = None
+        # 上一段「被算作说话」的最轻一块：自适应门限不能高过它，否则轻声句被吃成静音。
+        self._last_speech_min: Optional[float] = None
         self._buffer: list[np.ndarray] = []
         self._preroll: list[np.ndarray] = []
         self._speech_started = False
@@ -705,6 +743,56 @@ class VADBuffer:
         self._last_flush_reason: Optional[str] = None
         self._last_segment_started_at: Optional[float] = None
         self._last_segment_ended_at: Optional[float] = None
+        # 段内能量统计，用于校准 silence_threshold：
+        # speech_rms_min 是本段「被算作说话」的最轻一块，silence_rms_max 是
+        # 被算作静音的最响一块。阈值应当落在两者之间；若 silence_rms_max
+        # 贴着阈值（说明被切的其实是轻声说话），就是阈值偏高的直接证据。
+        self._speech_rms_min: Optional[float] = None
+        self._silence_rms_max: Optional[float] = None
+        self._last_segment_energy: dict = {}
+
+    def _base_gate(self) -> float:
+        """当前基础门限：固定阈值与「底噪 × margin」取大，并被「听过的最轻声」封顶。"""
+        gate = float(self.silence_threshold)
+        if not self.adaptive_threshold or self._noise_floor is None:
+            return gate
+        quiet = [v for v in (self._speech_rms_min, self._last_speech_min) if v]
+        if not quiet:
+            # 还没听到过一句人声：此时抬高门限没有安全边界（底噪可能就贴着说话电平），
+            # 一律不动，等第一段语音测到电平再启用自适应。
+            return gate
+        target = self._noise_floor * self.noise_margin_ratio
+        # 安全上限：门限必须明显低于「听过的最轻声」，否则轻声说话整段听不到。
+        target = min(target, min(quiet) * self.speech_headroom_ratio)
+        return max(gate, target)
+
+    def _update_noise_floor(self, rms: float, gate: float) -> None:
+        if not self.adaptive_threshold:
+            return
+        # 开口期间冻结底噪：轻声句尾不能被写进噪声底，否则门限自我抬高。
+        if self._speech_started:
+            return
+        # 只统计「不够响」的帧；人声不参与，避免门限被自己顶上去。
+        if rms > gate:
+            return
+        capped = min(max(rms, 0.0), self.noise_floor_max)
+        if self._noise_floor is None:
+            self._noise_floor = capped
+        else:
+            self._noise_floor += self._noise_alpha * (capped - self._noise_floor)
+
+    def _gate_for_state(self, base: float) -> float:
+        """开口后打 active 折（只在自适应开启时；关掉即完全保留旧行为）。"""
+        if self.adaptive_threshold and self._speech_started:
+            return base * self.active_threshold_ratio
+        return base
+
+    def current_threshold(self) -> float:
+        """当前生效的能量门限（开口后打 active 折），用于日志/调试。"""
+        return self._gate_for_state(self._base_gate())
+
+    def noise_floor(self) -> Optional[float]:
+        return self._noise_floor
 
     def _append_preroll(self, audio: np.ndarray) -> None:
         if self._preroll_max_samples <= 0 or len(audio) <= 0:
@@ -754,7 +842,17 @@ class VADBuffer:
     def feed(self, audio: np.ndarray) -> Optional[np.ndarray]:
         energy = float(np.sqrt(np.mean(audio ** 2)))
         now = time.time()
-        if energy > self.silence_threshold:
+        base_gate = self._base_gate()
+        self._update_noise_floor(energy, base_gate)
+        # 开口后门限打个折：句尾轻声（「…擦除」这类尾词）不至于被切成静音。
+        gate = self._gate_for_state(base_gate)
+        if energy > gate:
+            self._speech_peak = (
+                energy if self._speech_peak is None else max(self._speech_peak, energy)
+            )
+            self._speech_rms_min = (
+                energy if self._speech_rms_min is None else min(self._speech_rms_min, energy)
+            )
             if not self._speech_started:
                 self._speech_started = True
                 preroll_chunks = self._consume_preroll()
@@ -784,6 +882,9 @@ class VADBuffer:
             self._append_preroll(audio)
             return None
         if self._speech_started:
+            self._silence_rms_max = (
+                energy if self._silence_rms_max is None else max(self._silence_rms_max, energy)
+            )
             self._buffer.append(audio)
             self._speech_audio_samples += len(audio)
             self._trailing_silence_samples += len(audio)
@@ -823,6 +924,25 @@ class VADBuffer:
         return None
 
     def _reset(self):
+        if self._speech_audio_samples:
+            self._last_segment_energy = {
+                "speech_rms_min": self._speech_rms_min,
+                "silence_rms_max": self._silence_rms_max,
+                "speech_sec": self._speech_audio_samples / self.sample_rate,
+                "trailing_silence_sec": self._trailing_silence_samples / self.sample_rate,
+                # 门限/底噪一起记：排查「阈值压在噪声底上」时直接看这两个数。
+                "gate": self._base_gate(),
+                "noise_floor": self._noise_floor,
+                "speech_peak": self._speech_peak,
+                "speech_min": self._speech_rms_min,
+            }
+        if self._speech_peak:
+            self._last_speech_peak = self._speech_peak
+        if self._speech_rms_min:
+            self._last_speech_min = self._speech_rms_min
+        self._speech_peak = None
+        self._speech_rms_min = None
+        self._silence_rms_max = None
         self._buffer.clear()
         self._speech_started = False
         self._silence_start = None
@@ -835,6 +955,11 @@ class VADBuffer:
         return self._speech_started and self._silence_start is None
 
     @property
+    def trailing_silence_sec(self) -> float:
+        """当前段内已累积的尾部静音秒数（说话中为「距离最后一个有声样本多久」）。"""
+        return self._trailing_silence_samples / self.sample_rate
+
+    @property
     def has_pending_audio(self) -> bool:
         return self._speech_started and bool(self._buffer)
 
@@ -842,6 +967,11 @@ class VADBuffer:
         if not self._buffer:
             return None
         return np.concatenate(self._buffer)
+
+    @property
+    def last_segment_energy(self) -> dict:
+        """上一段结算时的能量统计（feed 返回非 None 后立即读）。"""
+        return self._last_segment_energy
 
     @property
     def last_flush_reason(self) -> Optional[str]:

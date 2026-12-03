@@ -336,6 +336,13 @@ export default function JobTracker() {
   const [composerOpen, setComposerOpen] = useState(false)
   const [creating, setCreating] = useState(false)
   const [createDraft, setCreateDraft] = useState<CreateApplicationDraft>(createInitialDraft)
+  // 收起「新增」不清草稿（清了就是输一半白丢），但要让入口说实话：
+  // 还留着上次的输入时按钮改成「继续新增」，否则下次点开一堆旧值像被塞了脏数据
+  const createDraftHasInput =
+    createDraft.company.trim() !== '' ||
+    createDraft.city.trim() !== '' ||
+    createDraft.position.trim() !== '' ||
+    createDraft.stage !== 'applied'
   const [createNotice, setCreateNotice] = useState<CreateNotice | null>(null)
   const [focusNotice, setFocusNotice] = useState<FocusNotice | null>(null)
   const [detailIntent, setDetailIntent] = useState<DetailIntent | null>(null)
@@ -793,7 +800,7 @@ export default function JobTracker() {
                     className="flex items-center gap-1.5 rounded-lg bg-accent-blue px-3 py-2 text-sm font-semibold text-white transition hover:brightness-110"
                   >
                     <Plus className="h-4 w-4" strokeWidth={2.2} />
-                    {composerOpen ? '收起新增' : '新增记录'}
+                    {composerOpen ? '收起新增' : createDraftHasInput ? '继续新增' : '新增记录'}
                   </button>
                 </div>
               ) : (
@@ -816,7 +823,7 @@ export default function JobTracker() {
                     className="flex items-center gap-1.5 rounded-lg bg-accent-blue px-3 py-2 text-sm font-semibold text-white transition hover:brightness-110"
                   >
                     <Plus className="h-4 w-4" strokeWidth={2.2} />
-                    {composerOpen ? '收起新增' : '新增记录'}
+                    {composerOpen ? '收起新增' : createDraftHasInput ? '继续新增' : '新增记录'}
                   </button>
                   {applications.length > 0 ? (
                     <button

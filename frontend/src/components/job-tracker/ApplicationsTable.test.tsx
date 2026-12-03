@@ -178,3 +178,48 @@ describe('ApplicationsTable', () => {
     expect(openReviews).toHaveBeenCalledWith(expect.objectContaining({ id: 1 }))
   })
 })
+
+describe('ApplicationsTable 草稿与服务端回写', () => {
+  const props = {
+    offerByAppId: new Map(),
+    onPatch: vi.fn(),
+    onDelete: vi.fn(),
+    onOpenOffer: vi.fn(),
+    onOpenReviews: vi.fn(),
+    search: '',
+    selectedId: 1,
+    onSelect: vi.fn(),
+    compactDetailLayout: false,
+  }
+
+  it('别处改了阶段时，保留本地未提交的备注', () => {
+    const { rerender } = render(
+      <ApplicationsTable applications={[app()]} {...props} />,
+    )
+    // 备注在「补充信息」折叠区里
+    fireEvent.click(screen.getByText('补充信息'))
+    const notes = screen.getByPlaceholderText(
+      '补充 JD 重点、薪资预期或内部推荐等信息',
+    ) as HTMLTextAreaElement
+    fireEvent.change(notes, { target: { value: '本地还没保存的备注' } })
+
+    // 模拟看板拖拽：阶段被别处改了，updated_at 随之变化
+    rerender(
+      <ApplicationsTable
+        applications={[app({ stage: 'interview2', updated_at: 1710000009 })]}
+        {...props}
+      />,
+    )
+
+    // 本地未提交字段不能被服务端值抹掉（这是用户报的「改了没保存」）
+    expect(
+      (
+        screen.getByPlaceholderText(
+          '补充 JD 重点、薪资预期或内部推荐等信息',
+        ) as HTMLTextAreaElement
+      ).value,
+    ).toBe('本地还没保存的备注')
+    // 没动过的字段必须跟随服务端，否则下次保存会把别处刚拖的阶段写回去
+    expect((screen.getByLabelText('当前阶段') as HTMLSelectElement).value).toBe('interview2')
+  })
+})

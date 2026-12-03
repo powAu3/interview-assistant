@@ -2,14 +2,21 @@ import { useState } from 'react'
 import { X, Plus, RotateCcw, GripVertical } from 'lucide-react'
 import { Section } from './shared'
 import { DEFAULT_QUICK_PROMPTS, getQuickPrompts, saveQuickPrompts } from '../control-bar/quickPrompts'
+import { useInterviewStore } from '@/stores/configStore'
 
 export default function QuickPromptsEditor() {
   const [prompts, setPrompts] = useState<string[]>(getQuickPrompts)
   const [newPrompt, setNewPrompt] = useState('')
 
   const persist = (next: string[]) => {
+    try {
+      saveQuickPrompts(next)
+    } catch {
+      // 写不进去就別改 UI：否则界面上看着删了，重启又回来
+      useInterviewStore.getState().pushToast('快捷提示词保存失败（浏览器存储不可用）', 'warn')
+      return
+    }
     setPrompts(next)
-    saveQuickPrompts(next)
     window.dispatchEvent(new Event('quick-prompts-updated'))
   }
 

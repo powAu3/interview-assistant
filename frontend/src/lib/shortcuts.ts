@@ -1,5 +1,6 @@
 export type ShortcutAction =
   | 'hideOrShowWindow'
+  | 'toggleContentProtection'
   | 'hardClearSession'
   | 'askFromServerScreen'
   | 'cancelAnswer'
@@ -30,6 +31,14 @@ export const defaultShortcuts: Record<ShortcutAction, ShortcutConfig> = {
     key: 'CommandOrControl+B',
     defaultKey: 'CommandOrControl+B',
     label: '隐藏/显示窗口',
+    category: '窗口',
+    status: 'available',
+  },
+  toggleContentProtection: {
+    action: 'toggleContentProtection',
+    key: 'CommandOrControl+Shift+S',
+    defaultKey: 'CommandOrControl+Shift+S',
+    label: '屏幕共享隐身开关',
     category: '窗口',
     status: 'available',
   },

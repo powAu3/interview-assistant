@@ -75,6 +75,96 @@ def _evict_other_local_engine_locked(
     if "funasr" not in keep and _funasr_engines:
         _log.info("Local STT mutex: evict funasr engines (primary=%s fallback=%s)", primary_provider, fallback)
         _funasr_engines.clear()
+
+
+# ---------------------------------------------------------------------------
+# 状态广播 / 本地引擎加载失败上报
+# ---------------------------------------------------------------------------
+
+_LOCAL_PROVIDER_LABELS = {"whisper": "Whisper", "funasr": "FunASR"}
+
+
+def _local_provider_label(provider: str) -> str:
+    """本地 provider 的展示名（错误文案按 provider 生成，不写死 Whisper）。"""
+    return _LOCAL_PROVIDER_LABELS.get(provider, provider or "本地 STT")
+
+
+def _broadcast_stt_status(payload: dict, status_event_type: str = "stt_status") -> None:
+    """复用 api.realtime.ws.broadcast 的 stt_status 通道下发引擎状态（不新增协议）。"""
+    try:
+        from api.realtime.ws import broadcast
+
+        event = {"type": status_event_type}
+        event.update(payload)
+        broadcast(event)
+    except Exception as e:
+        # 广播失败不能影响转写主流程（尤其是异常上报路径）
+        _log.debug("STT status broadcast failed: %s", e)
+
+
+def _load_local_engine(engine: STTEngine, provider: str, status_event_type: str = "stt_status") -> None:
+    """加载本地引擎并把失败原因带出到 stt_status。
+
+    以前这里的异常只被外层 except 吞掉、仅写日志，用户在录音中切到未安装
+    依赖的 provider（如 FunASR 未安装）完全无感知。异常语义保持不变：上报
+    之后继续向上抛，由调用方按原有逻辑处理。
+    """
+    try:
+        engine.load_model()
+    except Exception as e:
+        label = _local_provider_label(provider)
+        _log.error("Local STT %s load failed: %s", provider, e, exc_info=True)
+        _broadcast_stt_status(
+            {
+                "loaded": False,
+                "loading": False,
+                "provider": provider,
+                "error": f"{label} 本地引擎加载失败：{e}",
+            },
+            status_event_type,
+        )
+        raise
+
+
+# 记录配置里的主 STT provider，用于检测「provider 变更」并释放旧本地模型
+_last_configured_provider = ""
+
+
+def _evict_on_provider_change(cfg, effective_provider: str) -> None:
+    """配置里的主 STT provider 变化时，主动卸载旧本地引擎（释放 ~1GB 模型内存）。
+
+    只按配置（stt_provider）判断变更：内部为降级而显式请求 whisper/funasr 不会
+    来回触发，避免把正在使用的降级引擎反复清掉。这里只丢引用，不做任何同步
+    加载（音频采集路径不允许阻塞式加载）。
+    """
+    global _last_configured_provider, _whisper_preload_done
+    current = (getattr(cfg, "stt_provider", "") or "").strip() or (effective_provider or "").strip()
+    if not current:
+        return
+    with _engine_lock:
+        previous = _last_configured_provider
+        if previous == current:
+            return
+        _last_configured_provider = current
+        if not previous:
+            return
+        _log.info("STT provider changed %s -> %s, evict stale local engines", previous, current)
+        # keep 集必须按「新配置下真的会被用到的引擎」推导（主链路 / 降级目标 /
+        # 候选人链路），这也是 _evict_other_local_engine_locked 的既有约定。
+        # 传空串会把降级或候选人链路正在用的引擎一起清掉：例如主链路 doubao→generic
+        # 时 stt_fallback_provider=funasr 的 funasr 被卸掉，下一次远程失败就得在
+        # 采集线程上同步加载 ~1GB 模型（preload 只在启动时跑，不会补），整场卡顿。
+        _evict_other_local_engine_locked(
+            current,
+            fallback=_fallback_target(cfg),
+            in_use=current,
+            candidate=_candidate_local_provider(cfg),
+        )
+        # whisper 模型已被卸载时同步复位预载标记，避免上层误判「已就绪」
+        if not _whisper_engines and _engine is None:
+            _whisper_preload_done = False
+
+
 REMOTE_EMPTY_RETRY_PAD_MS = 240
 REMOTE_EMPTY_RETRY_MAX_AUDIO_SEC = 6.0
 
@@ -361,7 +451,7 @@ def _whisper_transcribe_fallback(
     _log.warning("Whisper fallback not loaded, loading synchronously for %.1fs audio", len(audio) / max(sample_rate, 1))
     from api.realtime.ws import broadcast
     broadcast({"type": status_event_type, "loaded": False, "loading": True, "provider": "whisper"})
-    engine.load_model()
+    _load_local_engine(engine, "whisper", status_event_type)
     _whisper_preload_done = bool(engine.is_loaded)
     broadcast({"type": status_event_type, "loaded": bool(engine.is_loaded), "loading": False, "provider": "whisper"})
     return _transcribe_with_whisper_lock(
@@ -440,7 +530,7 @@ def _funasr_fallback_transcribe(
     if not engine.is_loaded:
         _log.warning("FunASR fallback not loaded, loading synchronously for %.1fs audio", len(audio) / max(sample_rate, 1))
         broadcast({"type": status_event_type, "loaded": False, "loading": True, "provider": "funasr"})
-        engine.load_model()
+        _load_local_engine(engine, "funasr", status_event_type)
         broadcast({"type": status_event_type, "loaded": bool(engine.is_loaded), "loading": False, "provider": "funasr"})
     infer_lock = _local_infer_lock("funasr")
     acquired = False
@@ -584,6 +674,8 @@ def get_stt_engine(
     from core.config import get_config
     cfg = get_config()
     effective_provider = provider or cfg.stt_provider
+    # provider 切换时先释放旧本地模型（只丢引用，不做同步加载）
+    _evict_on_provider_change(cfg, effective_provider)
     if effective_provider == "iflytek":
         raise RuntimeError("讯飞 STT 已下线，请在设置中改为通用 ASR 或 Whisper")
     if effective_provider == "doubao":
@@ -763,7 +855,7 @@ def transcribe_with_fallback(
                             getattr(primary, "model_size", ""),
                         )
                         return ""
-                    primary.load_model()
+                    _load_local_engine(primary, selected_provider, status_event_type)
                 infer_lock = _local_infer_lock(selected_provider)
                 acquired = False
                 try:

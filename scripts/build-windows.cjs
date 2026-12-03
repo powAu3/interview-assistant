@@ -25,7 +25,7 @@ const runtime = JSON.parse(execFileSync(python, ['-c',
 if (runtime.bits !== 64 || runtime.version.join('.') !== '3.11') {
   throw new Error('The bundled runtime must be Python 3.11 x64.');
 }
-run(python, ['-c', 'import importlib.util; modules = ["uvicorn", "soundcard", "torch", "torchaudio", "faster_whisper", "funasr"]; assert all(importlib.util.find_spec(m) for m in modules), "Missing runtime dependency"; print("Python dependencies found")']);
+run(python, ['-c', 'import importlib.util; modules = ["uvicorn", "soundcard", "torch", "torchaudio", "faster_whisper", "funasr", "pynput"]; assert all(importlib.util.find_spec(m) for m in modules), "Missing runtime dependency"; print("Python dependencies found")']);
 run(process.execPath, [path.join(root, 'frontend', 'node_modules', 'typescript', 'bin', 'tsc'), '-b'], path.join(root, 'frontend'));
 run(process.execPath, [path.join(root, 'frontend', 'node_modules', 'vite', 'bin', 'vite.js'), 'build'], path.join(root, 'frontend'));
 

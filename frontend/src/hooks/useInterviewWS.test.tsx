@@ -122,6 +122,23 @@ describe('useInterviewWS', () => {
     expect(state.qaPairs[1].answer).toContain('part')
   })
 
+  it('removes the whole qa card when the backend suppresses an ack-only answer', () => {
+    render(<Harness />)
+    const ws = FakeWebSocket.instances[0]
+
+    act(() => {
+      ws.emitOpen()
+      ws.emitMessage({ type: 'answer_start', id: 'qa-noise', question: '嗯没有没有OK' })
+      ws.emitMessage({ type: 'answer_chunk', id: 'qa-noise', chunk: '在听呢，请继续' })
+      ws.emitMessage({ type: 'answer_start', id: 'qa-real', question: 'Redis 持久化讲一下' })
+      ws.emitMessage({ type: 'answer_suppressed', id: 'qa-noise' })
+    })
+
+    const state = useInterviewStore.getState()
+    expect(state.qaPairs.map((qa) => qa.id)).toEqual(['qa-real'])
+    expect(state.streamingIds).toEqual(['qa-real'])
+  })
+
   it('labels generation and persistence answer failures accurately', () => {
     render(<Harness />)
     const ws = FakeWebSocket.instances[0]

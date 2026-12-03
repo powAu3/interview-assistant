@@ -98,3 +98,15 @@ test('default think shortcuts are valid and unique', () => {
   const result = validateShortcutMap(shortcuts);
   assert.equal(result.ok, true);
 });
+
+test('content protection shortcut is exposed and does not clash', () => {
+  // 「屏幕共享隐身开关」此前只有托盘菜单能切，设置里看不到 —— 这条守住默认键。
+  const shortcuts = createShortcutState();
+  const item = shortcuts.toggleContentProtection;
+
+  assert.ok(item, 'toggleContentProtection must be part of the default map');
+  assert.equal(item.key, 'CommandOrControl+Shift+S');
+  assert.equal(item.category, '窗口');
+  assert.equal(isValidShortcutKey(item.key), true);
+  assert.equal(validateShortcutMap(shortcuts).ok, true);
+});

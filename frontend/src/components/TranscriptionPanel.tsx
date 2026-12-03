@@ -4,6 +4,7 @@ import { useInterviewStore } from '@/stores/configStore'
 
 export default function TranscriptionPanel() {
   const transcriptions = useInterviewStore((s) => s.transcriptions)
+  const interviewerPartial = useInterviewStore((s) => s.interviewerPartial)
   const isRecording = useInterviewStore((s) => s.isRecording)
   const audioLevel = useInterviewStore((s) => s.audioLevel)
   const isTranscribing = useInterviewStore((s) => s.isTranscribing)
@@ -145,7 +146,8 @@ export default function TranscriptionPanel() {
             )}
           </div>
         ) : (
-          transcriptions.map((text, i) => (
+          <>
+          {transcriptions.map((text, i) => (
             <div
               key={i}
               className="transcription-item px-3.5 py-2.5 rounded-lg bg-bg-tertiary/40 text-sm leading-relaxed text-text-primary"
@@ -155,6 +157,18 @@ export default function TranscriptionPanel() {
               {text}
             </div>
           ))
+          }
+          {interviewerPartial && (
+            <div
+              className="px-3.5 py-2.5 rounded-lg text-sm leading-relaxed text-text-primary/50 italic border border-dashed border-text-primary/15"
+            >
+              <span className="text-accent-blue/50 font-mono mr-1.5 text-[10px] select-none">··</span>
+              {interviewerPartial}
+              <span className="animate-pulse ml-0.5">▍</span>
+            </div>
+          )}
+          </>
+
         )}
         {showJumpToLatest && (
           <button

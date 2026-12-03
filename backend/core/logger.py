@@ -10,6 +10,7 @@ Usage in any module:
     logger = get_logger(__name__)
 """
 
+import datetime
 import logging
 import os
 import sys
@@ -23,6 +24,20 @@ _LOG_FORMAT = "%(asctime)s | %(levelname)-5s | %(name)s | %(message)s"
 _LOG_DATE_FMT = "%Y-%m-%d %H:%M:%S"
 
 _initialized = False
+
+
+class _MillisecondFormatter(logging.Formatter):
+    """%(asctime)s 补到毫秒。
+
+    标准 logging.Formatter 走 time.strftime，不支持 %f；而语音链路要看清
+    「段入队 / publish / 成题 / 首 token」的亚秒级先后关系，秒级时间戳会把
+    同一条关键路径压成同一秒，无法复盘。
+    """
+
+    def formatTime(self, record, datefmt=None):  # noqa: N802 - 覆盖父类接口
+        dt = datetime.datetime.fromtimestamp(record.created)
+        base = dt.strftime(datefmt or _LOG_DATE_FMT)
+        return f"{base}.{dt.microsecond // 1000:03d}"
 
 
 def _ensure_log_dir():
@@ -40,7 +55,7 @@ def _make_file_handler(
         path, when=when, backupCount=backup_count, encoding="utf-8"
     )
     handler.setLevel(level)
-    handler.setFormatter(logging.Formatter(_LOG_FORMAT, datefmt=_LOG_DATE_FMT))
+    handler.setFormatter(_MillisecondFormatter(_LOG_FORMAT, datefmt=_LOG_DATE_FMT))
     handler.suffix = "%Y-%m-%d"
     return handler
 
@@ -75,7 +90,7 @@ def setup_logging():
     if not any(isinstance(h, logging.StreamHandler) for h in root.handlers if not isinstance(h, TimedRotatingFileHandler)):
         console = logging.StreamHandler(sys.stderr)
         console.setLevel(logging.WARNING)
-        console.setFormatter(logging.Formatter(_LOG_FORMAT, datefmt=_LOG_DATE_FMT))
+        console.setFormatter(_MillisecondFormatter(_LOG_FORMAT, datefmt=_LOG_DATE_FMT))
         root.addHandler(console)
 
 

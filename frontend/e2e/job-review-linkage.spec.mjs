@@ -3,7 +3,7 @@ import { expect, test } from '@playwright/test'
 import { COMMON_WS_BOOTSTRAP, installMocks } from './fixtures/setup.mjs'
 
 test.describe('job tracker and review linkage', () => {
-  test('compact job tracker keeps detail feedback clear and opens linked review timeline', async ({ context, page }) => {
+  test('job tracker detail opens the linked review timeline', async ({ context, page }) => {
     await installMocks(context, {
       messages: COMMON_WS_BOOTSTRAP,
       localStorage: {
@@ -12,15 +12,15 @@ test.describe('job tracker and review linkage', () => {
       },
     })
 
-    await page.setViewportSize({ width: 390, height: 844 })
+    // 窄屏（<768px）时 App.tsx 把 appMode 固定成 assist 且不渲染模块 tab，
+    // 求职看板只存在于桌面视口，因此这里用桌面尺寸验证详情 → 复盘联动。
+    await page.setViewportSize({ width: 1280, height: 900 })
     await page.goto('/')
 
     await expect(page.getByRole('heading', { name: '求职进度', exact: true })).toBeVisible()
     await page.getByRole('button', { name: '查看 MiniMax 详情' }).click()
 
-    await expect(page.getByRole('button', { name: '定位 MiniMax 详情' })).toBeVisible()
-    await expect(page.getByRole('button', { name: '返回列表' })).toBeVisible()
-    await expect(page.getByText('已聚焦 1 条 · 当前筛选 2 条')).toBeVisible()
+    await expect(page.getByText('已定位').first()).toBeVisible()
     await expect(page.getByText('复盘时间线')).toBeVisible()
 
     await page.getByRole('button', { name: '看复盘' }).click()

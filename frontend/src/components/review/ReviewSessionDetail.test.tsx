@@ -792,3 +792,25 @@ describe('ReviewSessionDetail', () => {
     expect(screen.queryByText('旧轮询结果')).not.toBeInTheDocument()
   })
 })
+
+describe('ReviewSessionDetail 编辑态返回', () => {
+  it('改了信息没保存就点返回：先确认，取消则留在详情页', async () => {
+    apiMock.reviewSessionDetail.mockResolvedValueOnce(baseDetail)
+    const onBack = vi.fn()
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+
+    render(<ReviewSessionDetail sessionId={7} onBack={onBack} />)
+
+    await screen.findByText('一面复盘')
+    fireEvent.click(screen.getByTitle('编辑信息'))
+    fireEvent.change(screen.getByPlaceholderText('面试标题（可选）'), {
+      target: { value: '还没保存的标题' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '返回列表' }))
+
+    expect(confirmSpy).toHaveBeenCalled()
+    expect(onBack).not.toHaveBeenCalled()
+    expect(screen.getByPlaceholderText('面试标题（可选）')).toBeInTheDocument()
+    confirmSpy.mockRestore()
+  })
+})

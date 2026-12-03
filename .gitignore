@@ -7,6 +7,7 @@ build/
 venv/
 .venv/
 .pytest_cache/
+.pytest_tmp*/
 .coverage
 htmlcov/
 *.cover
@@ -20,6 +21,7 @@ frontend/dist/
 
 # Config & secrets (do not commit)
 backend/config.json
+backend/config.json.bak*
 backend/user_config.json
 .env
 .env.*
@@ -68,6 +70,10 @@ Desktop.ini
 *.iml
 *.sublime-*
 
+# 本地 AI/agent 工作目录（含个人笔记，不提交）
+.workbuddy/
+.zcode/
+
 # Logs (contain transcription/answer data, sensitive)
 log/
 
@@ -85,6 +91,9 @@ temp/
 docs/screenshots/review/
 frontend/output/
 output/
+# 视觉基线只保留 darwin/linux（CI 与 mac 本地各一份）；Windows 本地跑出的
+# win32 基线字体渲染差异大，提交进来只会互相打架。
+frontend/e2e/__screenshots__/**/*-win32.png
 
 # Playwright
 .playwright-cli/
@@ -105,3 +114,6 @@ release/
 .packaging/
 desktop/.cache/
 .codegraph/
+
+# 个人面试复盘（含公司、面试官、原题与逐题作答），只留本地
+docs/面试复盘-*.md

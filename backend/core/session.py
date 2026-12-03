@@ -40,6 +40,9 @@ class Session:
     candidate_asr_active_qa_id: str = ""
     candidate_asr_activity_at: float = 0.0
     last_llm_history_stats: dict = field(default_factory=dict)
+    # 本场面试的岗位 JD（会话级临时数据）：只用于对齐答题方向，面试结束/清空即丢弃，
+    # 不落库、不进 review。上限 4000 字，超出截断（防止 prompt 被整份 JD 撑爆）。
+    job_description: str = ""
     is_recording: bool = False
     is_paused: bool = False
     # PortAudio device ids are 0-based; use -1 as the unset / no-device sentinel.
@@ -58,6 +61,7 @@ class Session:
     CONVERSATION_TURNS_FOR_LLM = 6
     SCREEN_TURNS_FOR_LLM = 2
     MAX_CHARS_PER_MESSAGE = 2000
+    MAX_JOB_DESCRIPTION = 4000
     # 滚动摘要触发阈值:超过此条数后台压缩一次
     SUMMARY_TRIGGER = 12
     # 摘要后保留最近 N 条原文(必须为偶数,代表完整轮数 * 2)
@@ -350,11 +354,22 @@ class Session:
         self.system_summary = ""
         self._compaction_running = False
         self.last_llm_history_stats = {}
+        # 清空 = 本场结束：JD 是会话级临时数据，不能留到下一场
+        self.job_description = ""
+
+    def set_job_description(self, text: Optional[str]) -> str:
+        """设置本场岗位 JD，返回实际生效的文本（超长已截断，空白即清除）。"""
+        cleaned = (text or "").strip()
+        if len(cleaned) > self.MAX_JOB_DESCRIPTION:
+            cleaned = cleaned[: self.MAX_JOB_DESCRIPTION].rstrip()
+        self.job_description = cleaned
+        return cleaned
 
     def snapshot(self) -> dict:
         return {
             "is_recording": self.is_recording,
             "is_paused": self.is_paused,
+            "job_description": self.job_description,
             "transcriptions": list(self.transcription_history[-50:]),
             "candidate_transcriptions": list(self.candidate_transcription_history[-50:]),
             "candidate_answer_segments": [

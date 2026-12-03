@@ -36,6 +36,22 @@ export interface ModelFullInfo {
   has_key: boolean
 }
 
+/** 鼠标触发可派发的动作，与后端 services/mouse_trigger.py 的 MOUSE_TRIGGER_ACTIONS 对齐 */
+export type MouseTriggerAction =
+  | 'askFromServerScreen'
+  | 'addMultiServerScreenShot'
+  | 'cancelAnswer'
+  | 'hardClearSession'
+  | 'toggleInterviewOverlay'
+  | 'overlayPrevQuestion'
+  | 'overlayNextQuestion'
+  | 'toggleThinkMode'
+  /** 后端 DISABLED_ACTION 哨兵：配置里出现未知动作时归一化成它（不触发） */
+  | 'none'
+
+/** 鼠标触发按键：middle=中键，x1/x2=侧键 */
+export type MouseTriggerButton = 'middle' | 'x1' | 'x2'
+
 export interface AppConfig {
   models: ModelInfo[]
   active_model: number
@@ -58,6 +74,11 @@ export interface AppConfig {
   doubao_stt_app_id: string
   doubao_stt_access_token: string
   doubao_stt_api_key: string
+  // 凭据不再明文下发：服务端只回 *_set，true 表示已存值（留空提交 = 保持原值）
+  doubao_stt_api_key_set?: boolean
+  doubao_stt_access_token_set?: boolean
+  generic_stt_api_key_set?: boolean
+  generic_stt_custom_headers_set?: boolean
   doubao_stt_resource_id: string
   doubao_stt_boosting_table_id: string
   generic_stt_api_base_url: string
@@ -114,6 +135,10 @@ export interface AppConfig {
   assist_stop_answer_wait_sec?: number
   /** 停止录音时等待面试官 ASR segment worker 清空队列的最长秒数 */
   assist_interviewer_asr_drain_timeout_sec?: number
+  /** 同一句话的最大停顿（秒）：超过才算换句，用于把「说到一半想词」拼回一句 */
+  assist_utterance_join_gap_sec?: number
+  /** 换句的最短停顿（秒）：上一句已闭合且新段也闭合时，超过该值就提前断开 */
+  assist_utterance_split_gap_sec?: number
   /** 电脑截图区域：full | left_half | right_half | top_half | bottom_half */
   screen_capture_region?: string
   /** 截图送入识图模型前的最长边限制；0=不缩放 */
@@ -124,6 +149,24 @@ export interface AppConfig {
   written_exam_mode?: boolean
   /** 笔试模式下是否开启深度思考 */
   written_exam_think?: boolean
+  /** 全局鼠标触发：笔试客户端常吞键盘热键，鼠标钩子受影响小得多 */
+  mouse_trigger_enabled?: boolean
+  /** 鼠标触发派发到哪个快捷动作（见后端 mouse_trigger.MOUSE_TRIGGER_ACTIONS） */
+  mouse_trigger_action?: MouseTriggerAction
+  /** 触发按键：middle=中键，x1/x2=侧键 */
+  mouse_trigger_button?: MouseTriggerButton
+  /** 钩子运行状态：running/available 用于区分「开了但没起来」 */
+  mouse_trigger_status?: {
+    running?: boolean
+    available?: boolean
+    reason?: string
+    action?: MouseTriggerAction
+    button?: MouseTriggerButton
+    /** 后端下发的动作白名单，供设置页渲染下拉（旧后端可能缺失） */
+    actions?: MouseTriggerAction[]
+    /** 后端下发的按键白名单，供设置页渲染下拉（旧后端可能缺失） */
+    buttons?: MouseTriggerButton[]
+  }
   // --- Knowledge Base ---
   /** KB 总开关; 关闭后 pipeline 不查 KB,但 Drawer 里的手动测试仍可用 (force=True) */
   kb_enabled?: boolean
@@ -179,6 +222,10 @@ export interface OptionsInfo {
   stt_providers?: string[]
   whisper_models: string[]
   screen_capture_regions?: string[]
+  /** 鼠标触发可选动作；缺失时设置页回落到内置常量 */
+  mouse_trigger_actions?: MouseTriggerAction[]
+  /** 鼠标触发可选按键；缺失时设置页回落到内置常量 */
+  mouse_trigger_buttons?: MouseTriggerButton[]
 }
 
 export interface TokenUsage {

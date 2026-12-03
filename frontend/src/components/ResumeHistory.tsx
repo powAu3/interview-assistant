@@ -87,15 +87,23 @@ function ResumeHistoryDetailModal({
 
   if (entryId == null) return null
 
+  // 编辑态点遮罩/✕/Esc 都直接 onClose，和「取消」按钮语义混在一起：
+  // 用户分不清哪个是保存哪个是丢弃，输入的内容无声消失。有改动就先确认。
+  const dirty = editing && text !== (detail?.summary ?? '')
+  const requestClose = () => {
+    if (dirty && !window.confirm('摘要还没保存，关闭后会丢失修改。继续？')) return
+    onClose()
+  }
+
   return (
     <div
       className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
       aria-labelledby="resume-detail-title"
-      onClick={onClose}
+      onClick={requestClose}
       onKeyDown={(e) => {
-        if (e.key === 'Escape') onClose()
+        if (e.key === 'Escape') requestClose()
       }}
     >
       <div
@@ -110,7 +118,7 @@ function ResumeHistoryDetailModal({
             type="button"
             className="p-1 rounded-lg text-text-muted hover:text-text-primary hover:bg-bg-tertiary shrink-0"
             aria-label="关闭"
-            onClick={onClose}
+            onClick={requestClose}
           >
             ✕
           </button>

@@ -56,10 +56,13 @@ export interface InterviewSliceState {
   audioLevel: number
   isTranscribing: boolean
   transcriptions: string[]
+  interviewerPartial: string
   candidateTranscriptions: string[]
   qaPairs: QAPair[]
   streamingIds: string[]
   currentStreamingId: string | null
+  /** 本场岗位 JD（会话级临时数据）：只用于对齐答题方向，面试结束/清空即丢弃 */
+  jobDescription: string
 }
 
 export interface InterviewSliceActions {
@@ -68,6 +71,7 @@ export interface InterviewSliceActions {
   setAudioLevel: (v: number) => void
   setTranscribing: (v: boolean) => void
   addTranscription: (text: string) => void
+  setInterviewerPartial: (text: string) => void
   addCandidateTranscription: (text: string, meta?: { segmentId?: string; isFinal?: boolean }) => void
   startAnswer: (
     id: string,
@@ -86,9 +90,11 @@ export interface InterviewSliceActions {
     totalMs?: number,
   ) => void
   cancelAnswer: (id: string) => void
+  discardAnswer: (id: string) => void
   errorAnswer: (id: string, message: string) => void
   setVisionVerify: (id: string, verdict: 'PASS' | 'FAIL' | 'UNKNOWN', reason: string) => void
   setInitData: (data: any) => void
+  setJobDescription: (text: string) => void
   clearSession: () => void
 }
 
@@ -100,10 +106,12 @@ export const createInterviewSlice: StateCreator<RootState, [], [], InterviewSlic
   audioLevel: 0,
   isTranscribing: false,
   transcriptions: [],
+  interviewerPartial: "",
   candidateTranscriptions: [],
   qaPairs: [],
   streamingIds: [],
   currentStreamingId: null,
+  jobDescription: "",
 
   setRecording: (v) => set({ isRecording: v }),
   setPaused: (v) => set({ isPaused: v }),
@@ -111,7 +119,9 @@ export const createInterviewSlice: StateCreator<RootState, [], [], InterviewSlic
   setTranscribing: (v) => set({ isTranscribing: v }),
   addTranscription: (text) => set((s) => ({
     transcriptions: takeTail([...s.transcriptions, text], MAX_TRANSCRIPTIONS),
+    interviewerPartial: '',
   })),
+  setInterviewerPartial: (text) => set({ interviewerPartial: text }),
   addCandidateTranscription: (text, meta) => set((s) => {
     const segmentId = meta?.segmentId || null
     if (segmentId) {
@@ -255,6 +265,21 @@ export const createInterviewSlice: StateCreator<RootState, [], [], InterviewSlic
     })
   },
 
+  discardAnswer: (id) => {
+    // 后端判定为「在听呢」级应答（answer_suppressed）：整条撤掉，不留痕迹。
+    // 与 cancelAnswer 的区别：取消是用户动作，要留一个「已取消」的卡；
+    // 丢弃是系统判定这条本就不该存在，连卡片都不该出现。
+    _chunkBuffer.delete(id)
+    set((s) => {
+      const next = s.streamingIds.filter((x) => x !== id)
+      return {
+        currentStreamingId: next.length ? next[next.length - 1] : null,
+        streamingIds: next,
+        qaPairs: s.qaPairs.filter((qa) => qa.id !== id),
+      }
+    })
+  },
+
   errorAnswer: (id, message) => {
     _chunkBuffer.delete(id)
     set((s) => {
@@ -322,12 +347,15 @@ export const createInterviewSlice: StateCreator<RootState, [], [], InterviewSlic
       streamingIds: [],
       isRecording: data.is_recording ?? false,
       isPaused: data.is_paused ?? false,
+      jobDescription: data.job_description ?? "",
       sttLoaded: data.stt_loaded ?? false,
       candidateSttLoaded: false,
       candidateSttLoading: false,
       candidateSttProvider: '',
     })
   },
+
+  setJobDescription: (text) => set({ jobDescription: text }),
 
   clearSession: () => {
     _chunkBuffer.clear()
@@ -338,11 +366,13 @@ export const createInterviewSlice: StateCreator<RootState, [], [], InterviewSlic
     }
     set({
       transcriptions: [],
+      interviewerPartial: "",
       candidateTranscriptions: [],
       qaPairs: [],
       currentStreamingId: null,
       streamingIds: [],
       isPaused: false,
+      jobDescription: "",
       candidateSttLoaded: false,
       candidateSttLoading: false,
       candidateSttProvider: '',

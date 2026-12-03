@@ -37,17 +37,29 @@ export function sanitizeQuickPrompts(value: unknown): string[] {
 export function getQuickPrompts(): string[] {
   try {
     const saved = localStorage.getItem(STORAGE_KEY)
-    if (saved) {
+    // 必须区分「从未设置 / 脏数据」和「用户主动清空」：旧写法在清理后为空时
+    // 无条件回落默认值，用户把自定义快捷词全删完、重开设置又冒出 9 条默认，
+    // 看起来像删除没生效。
+    if (saved !== null) {
       const parsed = JSON.parse(saved)
       const sanitized = sanitizeQuickPrompts(parsed)
       if (sanitized.length > 0) return sanitized
+      // 存的就是空数组 = 用户主动清空；存了内容但清理后为空 = 脏数据，回落默认
+      if (Array.isArray(parsed) && parsed.length === 0) return []
     }
   } catch {}
   return DEFAULT_QUICK_PROMPTS
 }
 
 export function saveQuickPrompts(prompts: string[]) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitizeQuickPrompts(prompts)))
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitizeQuickPrompts(prompts)))
+  } catch (error) {
+    // 隐私模式/配额满时 setItem 会抛：不能静默吞掉，否则调用方以为写成功、
+    // 界面停在旧状态还说"已保存"
+    console.warn('保存快捷词失败', error)
+    throw error
+  }
 }
 
 export function readQuickPromptRecent(): Record<string, number> {

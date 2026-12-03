@@ -347,6 +347,19 @@ export default function ReviewSessionDetail({ sessionId, onBack }: Props) {
     ? Math.max(1, Math.floor((detail.ended_at - detail.started_at) / 60))
     : null
 
+  // 编辑态点返回会直接卸载组件：改了标题/公司/岗位却没保存，输入无声消失。
+  // 取消按钮是明确的丢弃，返回不是，所以这里确认一次。
+  const editDirty =
+    editing &&
+    (editForm.title !== (detail.title || '') ||
+      editForm.company !== (detail.company || '') ||
+      editForm.role !== (detail.role || ''))
+  const requestBack = () => {
+    if (savingEdit) return
+    if (editDirty && !window.confirm('面试信息还没保存，返回后会丢失修改。继续？')) return
+    onBack()
+  }
+
   return (
     <div className="flex-1 overflow-auto p-4 md:p-6">
       <div className="mx-auto max-w-7xl space-y-4">
@@ -354,9 +367,10 @@ export default function ReviewSessionDetail({ sessionId, onBack }: Props) {
           <div className="flex items-start gap-3">
             <button
               type="button"
-              onClick={onBack}
+              onClick={requestBack}
               className="mt-1 rounded-md p-1.5 text-text-muted transition-colors hover:bg-bg-tertiary hover:text-text-primary"
               title="返回列表"
+              aria-label="返回列表"
             >
               <ArrowLeft className="h-5 w-5" />
             </button>

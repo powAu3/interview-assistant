@@ -101,9 +101,11 @@ function readOverlayFontSize(): number {
 function readOverlayFontColor(): string {
   try {
     const raw = localStorage.getItem(INTERVIEW_OVERLAY_STORAGE_KEYS.fontColor)
-    if (raw && /^#[0-9a-fA-F]{6}$/.test(raw)) return raw
+    if (raw && /^#[0-9a-fA-F]{6}$/.test(raw) && raw !== '#e2e8f0') return raw
   } catch { /* ignore */ }
-  return '#e2e8f0'
+  // 提词默认色：柔和琥珀——比纯白低调（录屏/共享里不扎眼），
+  // 中亮度+自带三层黑描边在深浅背景上都清晰
+  return '#e6c88a'
 }
 
 function readOverlayShowBg(): boolean {

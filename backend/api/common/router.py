@@ -1,8 +1,10 @@
+import ipaddress
 import socket
 import threading
 import time
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 import requests
 from fastapi import APIRouter, UploadFile, File, HTTPException, Request
@@ -20,8 +22,13 @@ from core.config import (
 )
 from core.env import env_int
 from services.audio import AudioCapture
+from services import mouse_trigger
 from services.stt import get_stt_engine, set_whisper_language
-from api.common.config_payload import build_config_payload
+from api.common.config_payload import (
+    UTTERANCE_CFG_FIELDS,
+    build_config_payload,
+    normalize_utterance_cfg,
+)
 from api.common.model_health import (
     get_model_health,
     get_model_health_snapshot,
@@ -52,6 +59,8 @@ def _has_enabled_model(models: list) -> bool:
 
 class ConfigUpdate(BaseModel):
     models: Optional[list] = None
+    # 生成质量 v2 开关：此前只能手改 config.json，用户无法在运行时回退到 v1
+    answer_style_v2: Optional[bool] = None
     max_parallel_answers: Optional[int] = None
     active_model: Optional[int] = None
     temperature: Optional[float] = None
@@ -86,6 +95,16 @@ class ConfigUpdate(BaseModel):
     assist_asr_confirm_window_sec: Optional[float] = None
     assist_asr_group_max_wait_sec: Optional[float] = None
     assist_asr_interrupt_running: Optional[bool] = None
+    interviewer_streaming_asr: Optional[bool] = None
+    assist_asr_contiguous_hold_sec: Optional[float] = None
+    assist_utterance_assembler_enabled: Optional[bool] = None
+    assist_utterance_join_gap_sec: Optional[float] = None
+    assist_utterance_split_gap_sec: Optional[float] = None
+    assist_utterance_close_silence_sec: Optional[float] = None
+    assist_utterance_force_silence_sec: Optional[float] = None
+    assist_utterance_max_voice_sec: Optional[float] = None
+    assist_utterance_max_parts: Optional[int] = None
+    assist_utterance_dispatch_grace_sec: Optional[float] = None
     assist_high_churn_short_answer: Optional[bool] = None
     assist_realtime_max_tokens: Optional[int] = None
     assist_realtime_high_churn_max_tokens: Optional[int] = None
@@ -96,6 +115,10 @@ class ConfigUpdate(BaseModel):
     multi_screen_capture_idle_sec: Optional[float] = None
     written_exam_mode: Optional[bool] = None
     written_exam_think: Optional[bool] = None
+    # 全局鼠标触发（鼠标中键/侧键 → 派发到某个快捷动作）
+    mouse_trigger_enabled: Optional[bool] = None
+    mouse_trigger_action: Optional[str] = None
+    mouse_trigger_button: Optional[str] = None
     generic_stt_api_base_url: Optional[str] = None
     generic_stt_api_key: Optional[str] = None
     generic_stt_model: Optional[str] = None
@@ -123,6 +146,126 @@ class ConfigUpdate(BaseModel):
 
 
 _MODEL_API_KEY_KEEP = "__IA_KEEP_EXISTING_API_KEY__"
+
+# 这些字段不再回显明文（见 config_payload.build_config_payload），设置页读到的永远是空串；
+# 保存时会把空串原样回传，因此这里把「空串」解释为「保持原值」，避免用户只是改别的
+# 字段就把凭据清空。显式清空需要前端配合（后续提供清除按钮/哨兵值）。
+_SECRET_KEEP_WHEN_EMPTY_FIELDS = (
+    "doubao_stt_access_token",
+    "doubao_stt_api_key",
+    "generic_stt_api_key",
+    "generic_stt_custom_headers",
+)
+
+# 鼠标钩子重建去抖：连续保存（设置页每改一项都会整表提交）不应该反复
+# teardown/rebuild 系统级 pynput 监听器。
+_MOUSE_TRIGGER_APPLY_DEBOUNCE_SEC = 1.0
+_mouse_trigger_apply_lock = threading.Lock()
+_mouse_trigger_applied_sig: Optional[tuple] = None
+_mouse_trigger_applied_at = 0.0
+
+
+def _apply_mouse_trigger_debounced(cfg) -> None:
+    """按新配置重建全局鼠标钩子；1s 内同签名重复请求直接跳过。"""
+    global _mouse_trigger_applied_sig, _mouse_trigger_applied_at
+    sig = (
+        bool(getattr(cfg, "mouse_trigger_enabled", False)),
+        str(getattr(cfg, "mouse_trigger_action", "") or ""),
+        str(getattr(cfg, "mouse_trigger_button", "middle") or ""),
+    )
+    with _mouse_trigger_apply_lock:
+        now = time.monotonic()
+        if (
+            sig == _mouse_trigger_applied_sig
+            and (now - _mouse_trigger_applied_at) < _MOUSE_TRIGGER_APPLY_DEBOUNCE_SEC
+        ):
+            return
+        try:
+            mouse_trigger.apply_config(cfg)
+        except Exception:
+            # 钩子起不来只影响中键触发，不能让配置保存整体失败。
+            return
+        _mouse_trigger_applied_sig = sig
+        _mouse_trigger_applied_at = now
+
+
+def _is_blocked_outbound_ip(ip, allow_local: bool = False) -> bool:
+    """判断解析出的地址是否禁止由服务端发起请求。
+
+    ``allow_local`` 表示调用方本身就在本机（环回来源）。本机用户要连的
+    Ollama / LM Studio / one-api 都监听在 127.0.0.1 或内网，拦掉它们等于
+    废掉「获取模型列表」，所以对环回来源放行私网目标；LAN 客户端不放行。
+    链路本地/保留/多播/未指定地址永远拦（云厂商元数据服务都在这些段）。
+    """
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        return True
+    # 环回必须先判：ipaddress 把 ::1 也标成 reserved，放在 reserved 之后会把
+    # localhost 的 IPv6 解析结果拦掉（Windows 上 localhost 同时返回 ::1/127.0.0.1）。
+    if ip.is_loopback:
+        return not allow_local
+    if ip.is_reserved:
+        return True
+    if allow_local:
+        return False
+    # 默认按「必须公网可路由」判定：100.64.0.0/10（CGNAT，含阿里云元数据
+    # 100.100.100.200）这类段的 is_private / is_reserved 都是 False，
+    # 只有 is_global 能挡住。
+    return not ip.is_global
+
+
+def _validate_outbound_url(url: str, allow_local: bool = False) -> None:
+    """校验客户端传入的 URL 是否可以由服务端发起请求（防 SSRF 内网探测）。
+
+    只允许 http/https；非公网可路由地址一律拒绝，``allow_local`` 时放行私网
+    （本机来源连本地网关）。域名会先解析再逐个校验解析结果，避免
+    api.internal.example.com 指向 10.x，也覆盖 127.0.0.1.nip.io 这类
+    解析到环回的域名。
+    """
+    parsed = urlparse((url or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise HTTPException(400, "API Base URL 只允许 http:// 或 https://")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise HTTPException(400, "API Base URL 端口非法") from exc
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise HTTPException(400, "API Base URL 缺少主机名")
+    # 保留域名先挡住，不依赖 DNS。本机来源允许 localhost/.internal：
+    # 本地网关（Ollama 文档就是 http://localhost:11434/v1）必须能获取模型列表。
+    if not allow_local and (
+        host == "localhost" or host.endswith(".localhost") or host.endswith(".internal")
+    ):
+        raise HTTPException(400, f"API Base URL 不允许指向本机/内网域名: {host}")
+
+    def _check(raw_ip: str) -> None:
+        try:
+            ip = ipaddress.ip_address(raw_ip.split("%", 1)[0])
+        except ValueError:
+            return
+        if _is_blocked_outbound_ip(ip, allow_local):
+            raise HTTPException(400, f"API Base URL 不允许指向内网/环回地址: {raw_ip}")
+
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None:
+        _check(str(literal_ip))
+        return
+    try:
+        infos = socket.getaddrinfo(
+            host,
+            port or (443 if scheme == "https" else 80),
+            proto=socket.IPPROTO_TCP,
+        )
+    except OSError:
+        # 解析不出来说明这个域名本来就不可达（真正的请求会直接失败），
+        # 没必要在这里把错误口径变成 400，放行交给 HTTP 层报错。
+        return
+    for info in infos:
+        _check(str(info[4][0]))
 
 
 class ModelListRequest(BaseModel):
@@ -223,7 +366,16 @@ def _extract_remote_models(body: object) -> list[dict[str, str | None]]:
     return sorted(models_by_id.values(), key=lambda model: model["id"].lower())
 
 
-def _list_remote_models(api_base_url: str, api_key: str, api_type: str = "openai") -> dict:
+def _list_remote_models(
+    api_base_url: str,
+    api_key: str,
+    api_type: str = "openai",
+    allow_local: bool = False,
+) -> dict:
+    # 客户端可控 URL + 服务端可能附带已存凭据（api_key 传哨兵时）发起请求
+    # = 典型的 SSRF 面，先做地址校验。本机来源放行私网目标（本地网关），
+    # LAN 客户端仍只能访问公网地址。
+    _validate_outbound_url(api_base_url, allow_local=allow_local)
     candidates = _model_list_url_candidates(api_base_url, api_type)
     if not candidates:
         raise RuntimeError("API Base URL 不能为空")
@@ -287,10 +439,31 @@ async def api_get_models_full():
 
 
 @router.post("/config")
-async def api_update_config(body: ConfigUpdate):
+async def api_update_config(body: ConfigUpdate, request: Request = None):
     from core.config import ModelConfig
 
+    # 写配置属于本地管理操作：它能启停宿主上的系统级 pynput 全局鼠标钩子，
+    # 只允许环回来源（host 为 None 时按非环回处理），持有 LAN token 也不例外。
+    # request 默认 None 仅为兼容直接函数调用（单测/内部调用）；HTTP 路径下
+    # FastAPI 一定会注入真实 Request，不存在绕过。
+    if request is not None:
+        client_host = request.client.host if request.client else None
+        if not is_loopback_host(client_host):
+            # 前端会把 detail 原样弹给用户，所以这里必须说清「为什么」和「怎么办」，
+            # 否则 LAN/手机端只会看到保存按钮一直失败。
+            raise HTTPException(
+                403,
+                "配置写入仅允许本机访问：请在运行后端的这台电脑上打开 "
+                "http://127.0.0.1:端口 的设置页保存，局域网/手机端只能查看。",
+            )
+
     d = body.model_dump(exclude_none=True)
+    # 凭据字段不回显，设置页会把空串回存 → 空串视为「保持原值」。
+    cfg_before = get_config()
+    for field in _SECRET_KEEP_WHEN_EMPTY_FIELDS:
+        if field in d and not str(d[field] or "").strip():
+            if str(getattr(cfg_before, field, "") or "").strip():
+                d.pop(field, None)
     try:
         if "models" in d:
             raw_models = []
@@ -400,6 +573,23 @@ async def api_update_config(body: ConfigUpdate):
             d["assist_asr_group_max_wait_sec"] = max(
                 0.2, min(8.0, float(d["assist_asr_group_max_wait_sec"]))
             )
+        if "interviewer_streaming_asr" in d:
+            d["interviewer_streaming_asr"] = bool(d["interviewer_streaming_asr"])
+        if "assist_asr_contiguous_hold_sec" in d:
+            d["assist_asr_contiguous_hold_sec"] = max(
+                0.0, min(15.0, float(d["assist_asr_contiguous_hold_sec"]))
+            )
+        # 话语级组装：统一走 config_payload.normalize_utterance_cfg，
+        # 与读取侧/核心配置同一套区间（含 force_silence = close_silence + 0.1 的下限），
+        # 避免再出现「写入用 0.5、读端用 close+0.1」这类分裂。
+        utterance_patch = [k for k in UTTERANCE_CFG_FIELDS if k in d]
+        if utterance_patch:
+            cfg_now = get_config()
+            # 合并当前值，保证只改 close_silence 时 force_silence 的下限计算有依据
+            merged = {k: d.get(k, getattr(cfg_now, k, None)) for k in UTTERANCE_CFG_FIELDS}
+            normalized = normalize_utterance_cfg(merged)
+            for key in utterance_patch:
+                d[key] = normalized[key]
         if "assist_realtime_max_tokens" in d:
             d["assist_realtime_max_tokens"] = max(
                 256, min(4096, int(d["assist_realtime_max_tokens"]))
@@ -450,11 +640,33 @@ async def api_update_config(body: ConfigUpdate):
         if "kb_asr_deadline_ms" in d:
             d["kb_asr_deadline_ms"] = max(20, min(1000, int(d["kb_asr_deadline_ms"])))
 
+        if "mouse_trigger_action" in d:
+            action = str(d["mouse_trigger_action"] or "").strip()
+            if action not in mouse_trigger.MOUSE_TRIGGER_ACTIONS:
+                raise HTTPException(
+                    422,
+                    f"mouse_trigger_action 必须是 {list(mouse_trigger.MOUSE_TRIGGER_ACTIONS)} 之一",
+                )
+            d["mouse_trigger_action"] = action
+        if "mouse_trigger_button" in d:
+            button = str(d["mouse_trigger_button"] or "").strip().lower()
+            if button not in mouse_trigger.MOUSE_TRIGGER_BUTTONS:
+                raise HTTPException(
+                    422,
+                    f"mouse_trigger_button 必须是 {list(mouse_trigger.MOUSE_TRIGGER_BUTTONS)} 之一",
+                )
+            d["mouse_trigger_button"] = button
+
         await run_in_threadpool(update_config, d)
     except HTTPException:
         raise
     except (TypeError, ValueError, ValidationError) as e:
         raise HTTPException(400, str(e)) from e
+    # 鼠标钩子不是「存了配置就生效」的东西：它持有后台线程和系统级 hook，
+    # 配置一变就要按新开关/新按键重启（关掉时立刻释放钩子）。
+    # 1s 去抖：设置页整表提交时同一签名不会反复重建监听器。
+    if any(key.startswith("mouse_trigger_") for key in d):
+        await run_in_threadpool(_apply_mouse_trigger_debounced, get_config())
     if body.whisper_language is not None:
         set_whisper_language(body.whisper_language)
     if body.whisper_model is not None and get_config().stt_provider == "whisper":
@@ -508,6 +720,8 @@ async def api_options():
         "funasr_models": FUNASR_MODEL_OPTIONS,
         "stt_fallback_providers": STT_FALLBACK_PROVIDER_OPTIONS,
         "screen_capture_regions": SCREEN_CAPTURE_REGION_OPTIONS,
+        "mouse_trigger_actions": list(mouse_trigger.MOUSE_TRIGGER_ACTIONS),
+        "mouse_trigger_buttons": list(mouse_trigger.MOUSE_TRIGGER_BUTTONS),
     }
 
 
@@ -635,7 +849,7 @@ async def api_get_models_health():
 
 
 @router.post("/models/list")
-async def api_list_remote_models(body: ModelListRequest):
+async def api_list_remote_models(body: ModelListRequest, request: Request = None):
     api_base_url = (body.api_base_url or "").strip()
     api_key = (body.api_key or "").strip()
     if api_key == _MODEL_API_KEY_KEEP and body.model_index is not None:
@@ -649,9 +863,19 @@ async def api_list_remote_models(body: ModelListRequest):
     api_type = (body.api_type or "openai").strip().lower()
     if api_type not in ("openai", "anthropic", "responses"):
         api_type = "openai"
+    # 本机来源允许把 base_url 指向 127.0.0.1 / 内网（Ollama、LM Studio、one-api
+    # 这类本地网关）；LAN 客户端只能访问公网，避免把本机当内网探测代理。
+    allow_local = request is not None and is_loopback_host(
+        request.client.host if request.client else None
+    )
     # anthropic 类网关的模型列表通常在主配置（当前模型）对应的站点下
     try:
-        return await run_in_threadpool(_list_remote_models, api_base_url, api_key, api_type)
+        return await run_in_threadpool(
+            _list_remote_models, api_base_url, api_key, api_type, allow_local
+        )
+    except HTTPException:
+        # 地址校验失败要原样返回 400，不能包成 502
+        raise
     except Exception as e:
         raise HTTPException(502, f"获取模型列表失败: {e}") from e
 

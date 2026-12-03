@@ -1,4 +1,4 @@
-const { app, BrowserWindow, globalShortcut, Tray, Menu, nativeImage, ipcMain, screen } = require('electron');
+const { app, BrowserWindow, globalShortcut, Tray, Menu, nativeImage, ipcMain, screen, powerMonitor } = require('electron');
 const { spawn } = require('child_process');
 const path = require('path');
 const http = require('http');
@@ -53,6 +53,9 @@ const {
   relayChildOutput,
 } = require('./windowOptions');
 const { createMultiScreenBatch } = require('./multiScreenBatch');
+const { createRaiseScheduler } = require('./overlayRaise');
+const { findMissingShortcuts } = require('./shortcutHealth');
+const { createTriggerSniffer } = require('./childStdoutTriggers');
 
 const pkg = require('./package.json');
 
@@ -105,13 +108,15 @@ let overlayAutoResizeUntil = 0;
 let overlayPositionSaveTimer = null;
 let overlayPositionSaveForce = false;
 let overlayToggleBlockedUntil = 0;
+let shortcutsSuspended = false;
+let _shortcutHealthTimer = null;
 let lastOverlayState = {
   initialized: false,
   enabled: false,
   visible: false,
   opacity: 0.88,
   fontSize: 14,
-  fontColor: '#e2e8f0',
+  fontColor: '#e6c88a',
   showBg: true,
   mode: 'glass',
   focusWidthPct: 96,
@@ -122,38 +127,32 @@ let lastOverlayState = {
 };
 
 const OVERLAY_PRESET = { width: 480, height: 320, minWidth: 300, minHeight: 100, resizable: true };
+// 面试会场（有背景卡片 / 专注面板）的默认与最小尺寸。
+// 480x320 放不下「工具栏 + 分区 tabs + 题干 + 答案 + 岗位 JD 面板」，打开 JD 后答案区
+// 只剩两三行。放大到 760x500，最小 520x360：老配置里存着的 480x320 会在下次打开时
+// 被 clamp 上来，不需要用户手动拖。
+const GLASS_OVERLAY_PRESET = { width: 760, height: 500, minWidth: 520, minHeight: 360 };
 const PROMPT_OVERLAY_MIN_SIZE = { width: 180, height: 72 };
 const PROMPT_OVERLAY_MAX_SIZE = { heightRatio: 0.48 };
 const FOCUS_OVERLAY_MARGIN = 14;
 
-let _frontReassertTimer = null;
 const FRONT_REASSERT_LEVEL = 1;
 const FOCUS_OVERLAY_SHORTCUT_ACTIONS = new Set(['focusPrevTab', 'focusNextTab']);
 const VISIBLE_OVERLAY_SHORTCUT_ACTIONS = new Set(['cancelAnswer', 'overlayPrevQuestion', 'overlayNextQuestion']);
-const FRONT_REASSERT_DURATION = 5000;
-const FRONT_REASSERT_INTERVAL = 500;
 
-function applyTopMost(win) {
+// 置顶补位：只在 show 之后与「前台窗口切换」时补一两次，不含 moveTop（会抢焦点，
+// 见 5d2d25c）。不做常驻心跳——周期性 SetWindowPos 会留下规律性的 Z 序扰动，
+// 是这套东西里唯一可被枚举/钩子观测到的痕迹。
+function reassertTopMost(win) {
   if (!win || win.isDestroyed()) return;
+  if (typeof win.isVisible === 'function' && !win.isVisible()) return;
   win.setAlwaysOnTop(true, 'screen-saver', FRONT_REASSERT_LEVEL);
-  win.setContentProtection(true);
-  win.moveTop();
 }
 
-function keepWindowInFront(win) {
-  if (_frontReassertTimer) { clearInterval(_frontReassertTimer); _frontReassertTimer = null; }
-  if (!win || win.isDestroyed()) return;
-  const start = Date.now();
-  applyTopMost(win);
-  _frontReassertTimer = setInterval(() => {
-    if (!win || win.isDestroyed() || Date.now() - start > FRONT_REASSERT_DURATION) {
-      clearInterval(_frontReassertTimer);
-      _frontReassertTimer = null;
-      return;
-    }
-    applyTopMost(win);
-  }, FRONT_REASSERT_INTERVAL);
-}
+const overlayRaise = createRaiseScheduler({
+  raise: () => reassertTopMost(overlayWindow),
+  isPaused: () => _overlayDragging,
+});
 
 function getOverlayStateFilePath() {
   return path.join(app.getPath('userData'), 'overlay-window.json');
@@ -239,18 +238,20 @@ function getNormalOverlayBounds(mode) {
   const storedPos = getStoredOverlayPosition();
   const saved = loadOverlayWindowState();
   const storedSize = saved?.position;
-  const minOverlayWidth = OVERLAY_PRESET.minWidth || OVERLAY_PRESET.width;
-  const minOverlayHeight = OVERLAY_PRESET.minHeight || OVERLAY_PRESET.height;
+  const isPromptMode = mode === 'prompt';
+  const preset = isPromptMode ? OVERLAY_PRESET : GLASS_OVERLAY_PRESET;
+  const minOverlayWidth = preset.minWidth || preset.width;
+  const minOverlayHeight = preset.minHeight || preset.height;
   // prompt 模式宽度由内容自适应驱动 (受 promptMaxWidth 约束), 旧物理 position.w 无意义;
   // 直接用 promptMaxWidth 作初始宽, 避免重开时先显示旧值再被前端收窄/撑开。
   let width;
   let height;
-  if (mode === 'prompt') {
+  if (isPromptMode) {
     width = getPromptOverlayInitialWidth(lastOverlayState?.promptMaxWidth);
-    height = Math.max((storedSize?.h > 0) ? storedSize.h : OVERLAY_PRESET.height, minOverlayHeight);
+    height = Math.max((storedSize?.h > 0) ? storedSize.h : preset.height, minOverlayHeight);
   } else {
-    width = Math.max((storedSize?.w > 0) ? storedSize.w : OVERLAY_PRESET.width, minOverlayWidth);
-    height = Math.max((storedSize?.h > 0) ? storedSize.h : OVERLAY_PRESET.height, minOverlayHeight);
+    width = Math.max((storedSize?.w > 0) ? storedSize.w : preset.width, minOverlayWidth);
+    height = Math.max((storedSize?.h > 0) ? storedSize.h : preset.height, minOverlayHeight);
   }
   return {
     ...(storedPos ? storedPos : getDefaultOverlayBounds()),
@@ -263,8 +264,8 @@ function applyOverlayModeBounds() {
   if (!overlayWindow || overlayWindow.isDestroyed()) return;
   const mode = lastOverlayState?.mode || (lastOverlayState?.showBg === false ? 'prompt' : 'glass');
   overlayWindow.setMinimumSize(
-    mode === 'prompt' ? PROMPT_OVERLAY_MIN_SIZE.width : OVERLAY_PRESET.minWidth,
-    mode === 'prompt' ? PROMPT_OVERLAY_MIN_SIZE.height : OVERLAY_PRESET.minHeight,
+    mode === 'prompt' ? PROMPT_OVERLAY_MIN_SIZE.width : GLASS_OVERLAY_PRESET.minWidth,
+    mode === 'prompt' ? PROMPT_OVERLAY_MIN_SIZE.height : GLASS_OVERLAY_PRESET.minHeight,
   );
   const bounds = mode === 'focus' ? getFocusOverlayBounds() : getNormalOverlayBounds(mode);
   overlayWindow.setBounds(bounds, false);
@@ -370,7 +371,14 @@ function startPythonBackend() {
     windowsHide: true,
   });
 
-  relayChildOutput(pythonProcess.stdout, process.stdout, '[py] ');
+  // stdout 走哨兵嗅探器：鼠标中键触发经这行协议回传，其余照旧转发到控制台。
+  // stderr 保持纯转发（后端日志都在那边）。
+  const stdoutSniffer = createTriggerSniffer({
+    stream: pythonProcess.stdout,
+    sink: process.stdout,
+    prefix: '[py] ',
+    onTrigger: handleBackendTrigger,
+  });
   relayChildOutput(pythonProcess.stderr, process.stderr, '[py] ');
   if (app.isPackaged) {
     fs.mkdirSync(env.IA_LOG_DIR, { recursive: true });
@@ -386,6 +394,7 @@ function startPythonBackend() {
   });
   pythonProcess.on('close', (code) => {
     console.log(`[py] exited with code ${code}`);
+    try { stdoutSniffer.stop(); } catch { /* 流已随进程关闭 */ }
     pythonProcess = null;
     if (!isQuitting) {
       if (mainWindow) {
@@ -418,6 +427,9 @@ function createWindow() {
     },
   });
 
+  // 默认打开（每次启动都恢复保护）：截图/共享时窗口不可见。
+  // 状态存内存，用户临时关掉只对本次会话生效，重启回到保护态。
+  mainWindow._contentProtection = true;
   mainWindow.setContentProtection(true);
   const sendMaximizedState = () => {
     mainWindow.webContents.send('window-maximized', mainWindow.isMaximized());
@@ -483,7 +495,10 @@ function createOverlayWindow() {
     show: false,
     autoHideMenuBar: true,
     roundedCorners: true,
-    title: `${APP_DISPLAY_NAME} Overlay`,
+    // 标题刻意与主窗口一致，不带 "Overlay" 字样：skipTaskbar + 无边框，
+    // 用户看不到它，但 GetWindowText 能读到。带 "Overlay" 等于主动告诉
+    // 枚举窗口的客户端"这是个悬浮层"。
+    title: APP_DISPLAY_NAME,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -542,8 +557,8 @@ function createOverlayWindow() {
   overlayWindow.on('closed', () => {
     overlayWindow = null;
     _overlayDragging = false;
+    overlayRaise.cancel();
     if (_blurTimer) { clearTimeout(_blurTimer); _blurTimer = null; }
-    if (_frontReassertTimer) { clearInterval(_frontReassertTimer); _frontReassertTimer = null; }
   });
   overlayWindow.on('moved', () => schedulePersistOverlayPosition());
   overlayWindow.on('resize', () => schedulePersistOverlayPosition());
@@ -579,6 +594,7 @@ function showOverlayWindow() {
   if (!overlayWindow || overlayWindow.isDestroyed()) return;
   if (!lastOverlayState?.visible) {
     overlayWindow._pendingShow = false;
+    overlayRaise.cancel();
     overlayWindow.hide();
     return;
   }
@@ -594,7 +610,11 @@ function showOverlayWindow() {
     overlayWindow.show();
   }
   overlayWindow.setContentProtection(true);
-  keepWindowInFront(overlayWindow);
+  // 创建时已有 alwaysOnTop: true，但只靠创建那一刻置顶会被「自己也抢 topmost」
+  // 的客户端压下去。show 后补 3 次 setAlwaysOnTop（0/180/420ms，不 moveTop、
+  // 不激活）就收手；后续只在用户切换前台窗口时由 overlay_guard 触发补位。
+  // 不做常驻心跳：周期性 SetWindowPos 会形成可被观测的规律性 Z 序扰动。
+  overlayRaise.schedule();
 }
 
 function toggleWindow() {
@@ -732,9 +752,11 @@ function createTray() {
     {
       label: '屏幕共享隐身',
       type: 'checkbox',
-      checked: true,
+      checked: mainWindow?._contentProtection !== false,
       click: (menuItem) => {
-        mainWindow?.setContentProtection(menuItem.checked);
+        // 必须走同一个入口：直接 setContentProtection 会让 _contentProtection
+        // 停在旧值，下次按快捷键会「反着切」。
+        setContentProtection(menuItem.checked);
       },
     },
     { type: 'separator' },
@@ -818,6 +840,63 @@ function syncFocusOverlayShortcuts() {
   sendShortcutsState();
 }
 
+// RegisterHotKey 会在「别的进程抢注 / 系统睡眠唤醒 / 会话切换」后静默失效，
+// 而我们的状态还停在 registered —— 用户体感就是「快捷键按了没反应」。
+// 每 3s 复查一次：该注册却没注册上的（且当前上下文允许注册的）重新注册。
+const SHORTCUT_HEALTH_INTERVAL = 3000;
+
+function healLostShortcuts() {
+  if (shortcutsSuspended) return;
+  if (!globalShortcut || typeof globalShortcut.isRegistered !== 'function') return;
+
+  const missing = findMissingShortcuts(shortcuts, {
+    shouldManage: (action) => Boolean(shortcutCallbacks[action]) && isOverlayShortcutActive(action),
+    isRegistered: (key) => globalShortcut.isRegistered(key),
+  });
+  if (!missing.length) return;
+
+  let changed = false;
+  for (const action of missing) {
+    const shortcut = shortcuts[action];
+    const before = shortcut.status;
+    const ok = registerManagedShortcut(shortcut);
+    if (!ok && before === ShortcutStatus.Registered) {
+      // 状态本来是已注册、查询却说没有、重注册又失败 —— 更可能是平台的记账差异
+      // （macOS 上 isRegistered 的语义并不严格）。这时不要把状态打成 failed，
+      // 否则设置页会出现「明明能用却显示注册失败」的误导。
+      shortcut.status = before;
+    }
+    if (shortcut.status !== before) changed = true;
+  }
+  // 只在状态真的变了才广播，避免每 3s 一次无意义 IPC
+  if (changed) sendShortcutsState();
+}
+
+function startShortcutHealthCheck() {
+  if (_shortcutHealthTimer) return;
+  _shortcutHealthTimer = setInterval(healLostShortcuts, SHORTCUT_HEALTH_INTERVAL);
+  if (typeof _shortcutHealthTimer.unref === 'function') _shortcutHealthTimer.unref();
+}
+
+function stopShortcutHealthCheck() {
+  if (!_shortcutHealthTimer) return;
+  clearInterval(_shortcutHealthTimer);
+  _shortcutHealthTimer = null;
+}
+
+// 睡眠/休眠/锁屏回来之后，系统的热键表会被清掉，而 Electron 自己记的账还是
+// 「已注册」（isRegistered 只反映应用侧记账，抓不到这种系统级失效）。
+// 这类场景只能整体重注册：全部注销再按当前配置登记一遍。
+function reRegisterAllShortcuts() {
+  if (shortcutsSuspended) return;
+  try {
+    unregisterAllManagedShortcuts();
+    registerShortcuts();
+  } catch (error) {
+    console.warn('re-register shortcuts failed:', error?.message || error);
+  }
+}
+
 function registerShortcutSet(nextShortcuts) {
   const validation = validateShortcutMap(nextShortcuts);
   if (!validation.ok) {
@@ -869,6 +948,13 @@ function registerShortcutSet(nextShortcuts) {
 
 const shortcutCallbacks = {
   hideOrShowWindow: () => toggleWindow(),
+  toggleContentProtection: () => {
+    const next = toggleContentProtectionState();
+    notifyDesktopToast(
+      next ? '屏幕共享隐身已开启' : '屏幕共享隐身已关闭，现在可以被截图',
+      'info',
+    );
+  },
   hardClearSession: async () => {
     try {
       await postBackend('/api/clear');
@@ -951,17 +1037,20 @@ const shortcutCallbacks = {
     syncFocusOverlayShortcuts();
 
     if (nextVisible) {
+      // 先显示悬浮窗（inactive 不抢焦点），再隐藏主窗口——
+      // 反过来的话 mainWindow.hide() 触发的激活事件会弹到悬浮窗上（闪一下+抢焦点）
+      createOverlayWindow();
+      showOverlayWindow();
       if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
         mainWindow._hiddenByOverlay = true;
         mainWindow.hide();
       }
-      createOverlayWindow();
-      showOverlayWindow();
     } else {
       // 快捷键仅切换 overlay 可见性, 主窗口保持原状 (用户可通过 Cmd+B 或托盘唤回).
       // 只有 ControlBar 的 "结束面试" 按钮会走 sync-overlay-window IPC 恢复主窗口.
       if (overlayWindow && !overlayWindow.isDestroyed()) {
         overlayWindow._pendingShow = false;
+        overlayRaise.cancel();  // 隐藏后别再补位：会给隐藏窗口产生多余的重排
         overlayWindow.hide();
       }
     }
@@ -992,6 +1081,57 @@ function sendOverlayQuestionCommand(direction) {
   if (!lastOverlayState?.visible) return;
   if (!overlayWindow || overlayWindow.isDestroyed()) return;
   overlayWindow.webContents.send('overlay-question-command', direction);
+}
+
+// 鼠标中键触发：后端观察全局鼠标后写哨兵行，这里派发到与快捷键完全相同的回调表，
+// 鼠标/键盘走同一套动作语义，设置里只要选动作即可。
+//
+// 同一条通道还承载「内部事件」：overlay_guard 观察到前台窗口切到了置顶/全屏窗口时
+// 上报 raiseOverlay，用来补一次置顶。内部事件不进用户可绑定的动作表，也不走鼠标
+// 去抖（后端自己按 800ms 节流）。
+// 按动作分别去抖：原来用一个全局时间戳，用户 150-200ms 内连点两次中键想
+// 「显示 + 隐藏」时第二次必定被吞。后端侧已按 action 做 80ms 去抖，这里保持同量级，
+// 只用来兜住同一次按压被重复上报（双击的第二下本身就该触发一次，不该拦）。
+const MOUSE_TRIGGER_DEBOUNCE_MS = 80;
+const _lastMouseTriggerAt = new Map();
+
+const BACKEND_INTERNAL_TRIGGERS = {
+  raiseOverlay: () => {
+    if (!lastOverlayState?.visible) return;
+    overlayRaise.schedule();
+  },
+};
+
+function handleBackendTrigger(action) {
+  if (isQuitting) return;
+  const name = String(action || '').trim();
+  if (!name) return;
+
+  const internal = BACKEND_INTERNAL_TRIGGERS[name];
+  if (internal) {
+    try {
+      internal();
+    } catch {
+      /* 补位失败无需处理：下次 show / 切窗口时会重新调度 */
+    }
+    return;
+  }
+
+  const callback = shortcutCallbacks[name];
+  if (typeof callback !== 'function') {
+    console.warn(`backend trigger: 未知动作 ${name}`);
+    return;
+  }
+  const now = Date.now();
+  const lastAt = _lastMouseTriggerAt.get(name) || 0;
+  if (now - lastAt < MOUSE_TRIGGER_DEBOUNCE_MS) return;
+  _lastMouseTriggerAt.set(name, now);
+  try {
+    const result = callback();
+    if (result && typeof result.catch === 'function') result.catch(() => {});
+  } catch (error) {
+    console.warn('backend trigger failed:', error?.message || error);
+  }
 }
 
 ipcMain.handle('hide-window', () => mainWindow?.hide());
@@ -1029,14 +1169,22 @@ ipcMain.handle('toggle-always-on-top', () => {
   mainWindow.setAlwaysOnTop(next, 'floating');
   return next;
 });
-ipcMain.handle('toggle-content-protection', () => {
-  if (!mainWindow) return true;
-  const webContents = mainWindow.webContents;
-  const isProtected = mainWindow._contentProtection !== false;
-  mainWindow._contentProtection = !isProtected;
-  mainWindow.setContentProtection(!isProtected);
-  return !isProtected;
-});
+// 屏幕共享隐身只有一个真相源（mainWindow._contentProtection）：
+// 托盘菜单、快捷键、前端 IPC 都走这里，避免勾选状态和实际保护位各说各话。
+function setContentProtection(nextProtected) {
+  if (!mainWindow || mainWindow.isDestroyed()) return true;
+  const next = Boolean(nextProtected);
+  mainWindow._contentProtection = next;
+  mainWindow.setContentProtection(next);
+  return next;
+}
+
+function toggleContentProtectionState() {
+  const current = mainWindow?._contentProtection !== false;
+  return setContentProtection(!current);
+}
+
+ipcMain.handle('toggle-content-protection', () => toggleContentProtectionState());
 ipcMain.handle('get-window-state', () => ({
   maximized: mainWindow?.isMaximized() ?? false,
   alwaysOnTop: mainWindow?.isAlwaysOnTop() ?? false,
@@ -1118,6 +1266,7 @@ ipcMain.handle('sync-overlay-window', (_event, payload = {}) => {
   if (!state.visible) {
     if (overlayWindow && !overlayWindow.isDestroyed()) {
       overlayWindow._pendingShow = false;
+      overlayRaise.cancel();
       overlayWindow.hide();
     }
     return { ok: true, visible: false };
@@ -1133,6 +1282,7 @@ ipcMain.handle('sync-overlay-window', (_event, payload = {}) => {
     // 纯样式 sync：窗口保持当前 bounds，避免把内容自适应的 prompt 宽度打回满宽
     if (lastOverlayState.visible && !overlayWindow.isVisible() && overlayWindow._overlayReady) {
       overlayWindow.showInactive();
+      overlayRaise.schedule();
     }
   }
   return { ok: true, visible: true };
@@ -1142,6 +1292,7 @@ ipcMain.handle('set-shortcuts-suspended', (_event, on) => {
   // 设置页正在录制新快捷键时暂停全部全局热键：否则按下的组合键会
   // 触发旧绑定（Ctrl+B 藏主窗口 / Ctrl+. 清空会话），录制 UI 直接被带走。
   const suspend = on === true;
+  shortcutsSuspended = suspend;
   try {
     if (suspend) {
       unregisterAllManagedShortcuts();
@@ -1166,7 +1317,18 @@ ipcMain.handle('resize-overlay-window', (_event, payload = {}) => {
   const area = screen.getDisplayNearestPoint(center).workArea;
   const nextWidth = Number(payload.width);
   const nextHeight = Number(payload.height);
-  const promptMaxWidth = Math.max(200, Math.min(PROMPT_OVERLAY_MAX_WIDTH, Number(lastOverlayState?.promptMaxWidth) || PROMPT_OVERLAY_DEFAULT_WIDTH));
+  // 优先用渲染进程请求里携带的当前 promptMaxWidth：滑条刚改动时
+  // lastOverlayState 可能还是旧值，按旧值钳宽会把窗口钳窄造成瞬态右裁
+  const requestedMaxWidth = Number(payload.promptMaxWidth);
+  const promptMaxWidth = Math.max(
+    200,
+    Math.min(
+      PROMPT_OVERLAY_MAX_WIDTH,
+      Number.isFinite(requestedMaxWidth) && requestedMaxWidth > 0
+        ? requestedMaxWidth
+        : (Number(lastOverlayState?.promptMaxWidth) || PROMPT_OVERLAY_DEFAULT_WIDTH),
+    ),
+  );
   const width = Number.isFinite(nextWidth)
     ? Math.max(PROMPT_OVERLAY_MIN_SIZE.width, Math.min(promptMaxWidth, area.width - 16, Math.round(nextWidth)))
     : bounds.width;
@@ -1185,6 +1347,7 @@ ipcMain.handle('resize-overlay-window', (_event, payload = {}) => {
 // M3: 添加 destroyOverlay 接口，支持显式销毁悬浮窗
 ipcMain.handle('destroy-overlay', () => {
   if (overlayWindow && !overlayWindow.isDestroyed()) {
+    overlayRaise.cancel();
     overlayWindow.destroy();
     overlayWindow = null;
   }
@@ -1339,6 +1502,15 @@ app.whenReady().then(async () => {
   createWindow();
   createTray();
   registerShortcuts();
+  startShortcutHealthCheck();
+
+  // 唤醒 / 解锁后热键表大概率已被系统清空，整体重注册一次
+  try {
+    powerMonitor.on('resume', reRegisterAllShortcuts);
+    powerMonitor.on('unlock-screen', reRegisterAllShortcuts);
+  } catch {
+    /* 个别平台不支持这些事件 */
+  }
 
   setImmediate(() => {
     if (overlayWindow && !overlayWindow.isDestroyed()) return;
@@ -1361,6 +1533,8 @@ app.on('activate', () => {
 
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
+  stopShortcutHealthCheck();
+  overlayRaise.cancel();
   if (overlayPositionSaveTimer) {
     clearTimeout(overlayPositionSaveTimer);
     overlayPositionSaveTimer = null;

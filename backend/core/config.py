@@ -156,7 +156,8 @@ class AppConfig(BaseModel):
     candidate_remote_stt_enabled: bool = False
     # 候选人真实回答上下文：下一轮问题可携带，追问时强优先，非追问时作为可忽略背景。
     candidate_context_enabled: bool = True
-    candidate_context_wait_ms: int = 200
+    # 候选人上下文等待：0=不等（有则用、无则略，绝不拖慢主流程——用户指令）
+    candidate_context_wait_ms: int = 0
     candidate_context_max_chars: int = 900
     candidate_context_min_chars: int = 6
     candidate_streaming_asr_enabled: bool = True
@@ -184,23 +185,78 @@ class AppConfig(BaseModel):
     assist_transcription_merge_gap_sec: float = 2.0
     # 从第一段 ASR 起最长等待（秒），超时强制送出，避免对方长停顿导致永远不触发
     assist_transcription_merge_max_sec: float = 12.0
-    # 主链路 VAD 单段最长语音（秒），避免面试官连续讲话被攒成超长音频导致远程 ASR 超时
-    assist_vad_max_speech_sec: float = 18.0
+    # 主链路 VAD 单段最长语音（秒），避免面试官连续讲话被攒成超长音频导致远程 ASR 超时。
+    # 2026-11-03 实测 18s 会把 20-31s 的长问题硬切成两问，本地 FunASR 32s 推理 ~3s 可接受。
+    assist_vad_max_speech_sec: float = 32.0
     # 主链路 VAD 单段最短语音（秒）；短于该值的片段视为噪声/语气词丢弃，不送 STT。
     # 调小可减少短句被误丢（漏听），调大可减少噪声片段送 STT。原硬编码 0.5。
     assist_vad_min_speech_sec: float = 0.3
+    # 自适应噪声底：门限 = max(silence_threshold, 底噪 × 10^(margin_db/20))，
+    # 且被"近期语音峰值 × 0.5"封顶（信噪比不够时自动退回固定阈值，不会更差）。
+    # 关掉即回到纯固定阈值（旧行为）。
+    assist_vad_adaptive: bool = True
+    assist_vad_noise_margin_db: float = 6.0
     # 实时辅助：问句候选组在最后一条有效追问后静默超过该秒数再确认提交
     assist_asr_confirm_window_sec: float = 0.45
+    # 实时辅助：单个"promote"问句组（一句话成题）的确认秒数；调小换触发时延。
+    # 低于 1.15 后，(0.7,1.15)s 间隔到达的补充句会从"并进同组"退化为"拆开+丢尾"
+    # （回放实测：问句后 1s 的「控制台里面」旧值能并组），0.9 为折中
+    # （读端钳制 0.1~2.0，见 asr_state）
+    assist_asr_fast_confirm_sec: float = 1.15
     # 实时辅助：候选问句组从第一条有效追问开始的最长等待时间
     assist_asr_group_max_wait_sec: float = 1.2
+    # 实时辅助：问句派发后的晚到约束尾句宽限（秒），期间尾句会并进同一问。
+    # 10-25 日志 14 次命中（尾句相对派发 +0~1s）；11 月日志"零命中"是回放场景
+    # 不含尾句，不是模式消失——说完才补的尾句（如「用 Java 写」）实测相对派发
+    # 间隔 1.3~1.9s，压到 0.5 会系统性漏接且静默丢弃（读端钳制 0~3s，见 asr_state）
+    assist_asr_late_constraint_grace_sec: float = 1.2
     # 实时辅助：确认新问句组后是否中断仍在生成的旧 ASR 回答
     assist_asr_interrupt_running: bool = True
+    # 面试官声道流式 ASR：说完立即定稿（跳过整段推理等待），解码与说话并行。
+    # stt_provider=funasr 用本地 paraformer-streaming：边说边出字（interviewer_partial）；
+    # doubao 用 nostream 接口流式输入：同模型同热词，无中途字幕，段尾负包收全量。
+    # 流式引擎失败/空结果（doubao 30s 冷却）时自动回退离线整段转写。
+    interviewer_streaming_asr: bool = True
+    # 面试官段转写并发度（段与段之间无依赖）：单线程时一场 553 段的队列积压
+    # p90 达 16s。转写并发、发布仍按入队顺序串行，组句器不跨线程。
+    # doubao 是远程调用，2~3 已能覆盖段间隔；调高只会堆连接数。
+    interviewer_asr_concurrency: int = 3
+    # 连贯语音段（间隔 <=1.5s）转写无终止标点时的未完句持有秒数：等续句并回同一问，
+    # 防止长问题尾句被拆成独立问题；0=关闭持有。有终止标点的完整句不受影响。
+    assist_asr_contiguous_hold_sec: float = 4.5
+    # 话语级组装（根治「一句话被 VAD 拆成多问」）：按语音时间轴拼接相邻段，
+    # 只在「终止标点 + 疑问信号 + 句末静音」同时满足时提交；关闭后回退旧链路。
+    assist_utterance_assembler_enabled: bool = True
+    # 同一句话的语音间隔上限：本段起点距上段语音终点 <= 该值即视为续句，
+    # 与 STT 耗时/队列积压无关（旧 merge gap 按 ASR 结果到达时刻计时，必然失效）。
+    # 2026-11-18 真机对账 2.0→3.0：换气想词（2~3s 停顿）的同句两半不再被拆成两题。
+    assist_utterance_join_gap_sec: float = 3.0
+    # 换句的最小停顿：新段起点距上段语音终点超过该值，且两句结构都闭合时才断开。
+    # 面试官换口气（0.5~1.2s）接着说的是同一句；11-18 两场 4 次「一题拆两题」
+    # 全是 0.1~1.0s 的换气停顿，没一次是真的换句。
+    assist_utterance_split_gap_sec: float = 1.2
+    # 句末静音达到该值且结构闭合才提交；与 STT 耗时并行，通常不额外增加等待。
+    assist_utterance_close_silence_sec: float = 1.2
+    # 结构不闭合（半句）时的兜底静音：超过则按「可能没说完」提交，避免永远不答。
+    assist_utterance_force_silence_sec: float = 3.0
+    # 单次发言的语音时长上限：超过强制结算，防止长独白无限拼接。
+    # 取 30s：2026-11-09 实测一段完整长问题语音 19.6s，18s 会把正常长句截成半句。
+    assist_utterance_max_voice_sec: float = 30.0
+    # 单次发言最多拼接的 ASR 段数。
+    assist_utterance_max_parts: int = 6
+    # 话语级组装的派发宽限（秒）：闭合时已等过句末静音，默认不再额外等待。
+    # 旧链路的 1.2s 尾句宽限只服务 append_late_constraint_tail（新链路不调用），
+    # 保留非 0 值等于每问白加这么多延迟。
+    assist_utterance_dispatch_grace_sec: float = 0.0
     # 实时辅助：高 churn 场景下自动切短答，优先跟住最新问题
     assist_high_churn_short_answer: bool = False
-    # 实时语音问答默认输出 token 上限，避免首题展开过长拖慢后续题。
-    assist_realtime_max_tokens: int = 720
-    # 高 churn 短答模式的更严格 token 上限。
-    assist_realtime_high_churn_max_tokens: int = 320
+    # 答题风格 v2：骨架轮换 + 因果链深度 + 不设字数区间（见 docs/方案-生成质量v2-2026-11-10.md）。
+    # False 时回退到"八股题收在坑上 + 字数区间"的旧提示词，可一键切回基线。
+    answer_style_v2: bool = False
+    # 实时语音问答默认输出 token 上限；详细模式 900-1500 字需要 ~2000 token 空间。
+    assist_realtime_max_tokens: int = 2200
+    # 高 churn 短答模式的更严格 token 上限；260 字追问约需 340-400 token（审查 P2-1）。
+    assist_realtime_high_churn_max_tokens: int = 420
     # stop 时等待 answer worker 收尾的最长时间；压测 interviewer 转写链路时可设为 0。
     assist_stop_answer_wait_sec: float = 3.0
     # stop 时等待面试官 ASR segment worker 清空队列的最长时间；本地 Whisper 需要更宽裕。
@@ -215,6 +271,13 @@ class AppConfig(BaseModel):
     written_exam_mode: bool = False
     # 笔试模式下是否开启 think（深度思考），默认关闭以加快响应
     written_exam_think: bool = False
+    # 全局鼠标触发：笔试客户端常吞键盘热键，鼠标钩子受影响小得多。
+    # 由 backend/services/mouse_trigger.py 用 pynput 观察，触发经 stdout 哨兵交给 Electron。
+    mouse_trigger_enabled: bool = False
+    # 触发的动作，取值见 mouse_trigger.MOUSE_TRIGGER_ACTIONS
+    mouse_trigger_action: str = "askFromServerScreen"
+    # 触发按键：middle=中键，x1/x2=鼠标侧键
+    mouse_trigger_button: str = "middle"
 
     # --- Knowledge Base ---
     # 路径相对 backend/ 目录解析; 默认值与 .gitignore (backend/data/kb/) 对齐。
@@ -280,7 +343,7 @@ class AppConfig(BaseModel):
         self.candidate_context_wait_ms = max(0, min(2000, int(self.candidate_context_wait_ms or 0)))
         self.candidate_context_max_chars = max(100, min(4000, int(self.candidate_context_max_chars or 900)))
         self.candidate_context_min_chars = max(1, min(100, int(self.candidate_context_min_chars or 6)))
-        self.assist_realtime_max_tokens = max(256, min(4096, int(self.assist_realtime_max_tokens or 720)))
+        self.assist_realtime_max_tokens = max(256, min(4096, int(self.assist_realtime_max_tokens or 2200)))
         self.assist_realtime_high_churn_max_tokens = max(
             128,
             min(self.assist_realtime_max_tokens, int(self.assist_realtime_high_churn_max_tokens or 320)),
@@ -323,8 +386,40 @@ class AppConfig(BaseModel):
         if not self.models:
             self.models = [_default_model_config()]
         self.screen_capture_max_long_edge = max(0, min(4000, int(self.screen_capture_max_long_edge or 0)))
-        self.assist_vad_max_speech_sec = max(6.0, min(60.0, float(self.assist_vad_max_speech_sec or 18.0)))
+        self.assist_vad_max_speech_sec = max(6.0, min(60.0, float(self.assist_vad_max_speech_sec or 32.0)))
         self.assist_vad_min_speech_sec = max(0.1, min(2.0, float(self.assist_vad_min_speech_sec or 0.3)))
+        self.assist_vad_adaptive = bool(self.assist_vad_adaptive)
+        self.assist_vad_noise_margin_db = max(
+            0.0, min(18.0, float(self.assist_vad_noise_margin_db or 6.0))
+        )
+        self.assist_asr_contiguous_hold_sec = max(
+            0.0,
+            min(15.0, float(self.assist_asr_contiguous_hold_sec if self.assist_asr_contiguous_hold_sec is not None else 4.5)),
+        )
+        self.assist_utterance_assembler_enabled = bool(self.assist_utterance_assembler_enabled)
+        self.assist_utterance_join_gap_sec = max(
+            0.3, min(4.0, float(self.assist_utterance_join_gap_sec or 3.0))
+        )
+        # 钳制区间与 config_payload.normalize_utterance_cfg / assist.utterance 一致
+        self.assist_utterance_split_gap_sec = max(
+            0.3, min(3.0, float(self.assist_utterance_split_gap_sec or 1.2))
+        )
+        self.assist_utterance_close_silence_sec = max(
+            0.4, min(3.0, float(self.assist_utterance_close_silence_sec or 1.2))
+        )
+        self.assist_utterance_force_silence_sec = max(
+            self.assist_utterance_close_silence_sec + 0.1,
+            min(10.0, float(self.assist_utterance_force_silence_sec or 3.0)),
+        )
+        self.assist_utterance_max_voice_sec = max(
+            10.0, min(60.0, float(self.assist_utterance_max_voice_sec or 30.0))
+        )
+        self.assist_utterance_max_parts = max(
+            1, min(20, int(self.assist_utterance_max_parts or 6))
+        )
+        self.assist_utterance_dispatch_grace_sec = max(
+            0.0, min(2.0, float(self.assist_utterance_dispatch_grace_sec or 0.0))
+        )
         self.assist_stop_answer_wait_sec = max(0.0, min(20.0, float(self.assist_stop_answer_wait_sec)))
         self.assist_interviewer_asr_drain_timeout_sec = max(
             0.5,

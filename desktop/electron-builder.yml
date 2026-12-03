@@ -10,11 +10,12 @@ electronLanguages:
 directories:
   output: ../release
 files:
-  - main.js
-  - preload.js
-  - shortcuts.js
-  - windowOptions.js
-  - multiScreenBatch.js
+  # 顶层 *.js 全量纳入（main.js / preload.js / shortcuts.js / windowOptions.js /
+  # multiScreenBatch.js / overlayRaise.js / shortcutHealth.js / childStdoutTriggers.js），
+  # 避免新增模块时漏登记导致打包版 MODULE_NOT_FOUND。
+  - '*.js'
+  - '!*.test.js'
+  - '!**/node_modules/**'
   - app-title.json
   - icon.png
   - package.json

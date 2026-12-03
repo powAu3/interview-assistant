@@ -60,6 +60,12 @@ type SpeechForm = {
   generic_stt_api_key: string
   generic_stt_model: string
   generic_stt_custom_headers: string
+  // 后端已改为只回布尔（凭据不再明文下发）：*_set=true 表示服务端已存有该值，
+  // 输入框留空提交表示「保持原值」，所以完整性判断必须把这两者一起算。
+  doubao_stt_api_key_set?: boolean
+  doubao_stt_access_token_set?: boolean
+  generic_stt_api_key_set?: boolean
+  generic_stt_custom_headers_set?: boolean
   candidate_asr_enabled: boolean
   candidate_stt_provider: string
   candidate_whisper_model: string
@@ -118,7 +124,9 @@ const DEFAULT_SPEECH_FORM: SpeechForm = {
   transcription_min_sig_chars: 2,
   assist_transcription_merge_gap_sec: 2.0,
   assist_transcription_merge_max_sec: 12.0,
-  assist_vad_max_speech_sec: 18.0,
+  // 与后端 AppConfig 对齐（core/config.py:32.0）。写 18 会在「配置未加载 /
+  // 字段缺失」时把 32s 静默下调，20~31s 的长问题会被 VAD 硬切成两问。
+  assist_vad_max_speech_sec: 32.0,
   assist_asr_confirm_window_sec: 0.45,
   assist_asr_group_max_wait_sec: 1.2,
   assist_high_churn_short_answer: false,
@@ -181,6 +189,10 @@ function speechFormFromConfig(config: AppConfig): SpeechForm {
     generic_stt_api_key: config.generic_stt_api_key ?? DEFAULT_SPEECH_FORM.generic_stt_api_key,
     generic_stt_model: config.generic_stt_model ?? DEFAULT_SPEECH_FORM.generic_stt_model,
     generic_stt_custom_headers: config.generic_stt_custom_headers ?? DEFAULT_SPEECH_FORM.generic_stt_custom_headers,
+    doubao_stt_api_key_set: config.doubao_stt_api_key_set ?? false,
+    doubao_stt_access_token_set: config.doubao_stt_access_token_set ?? false,
+    generic_stt_api_key_set: config.generic_stt_api_key_set ?? false,
+    generic_stt_custom_headers_set: config.generic_stt_custom_headers_set ?? false,
     candidate_asr_enabled: config.candidate_asr_enabled ?? DEFAULT_SPEECH_FORM.candidate_asr_enabled,
     candidate_stt_provider: config.candidate_stt_provider ?? DEFAULT_SPEECH_FORM.candidate_stt_provider,
     candidate_whisper_model: config.candidate_whisper_model ?? DEFAULT_SPEECH_FORM.candidate_whisper_model,
@@ -305,6 +317,15 @@ export default function SpeechTab({ variant = 'engines' }: { variant?: 'engines'
   }, [config, dirty, resetBaseline])
 
   const handleSave = async (): Promise<{ ok: boolean; error?: string }> => {
+    if (!config) {
+      // 配置还没拉到时 form 是 DEFAULT_SPEECH_FORM（stt_provider=whisper、
+      // silence_duration=1.2、max_speech=18）。整表 POST 会把这些默认值写成
+      // live 配置：豆包被换成 whisper、热词表被清空、长问题被 18s 硬切。
+      // 与 ModelsTab 的守卫保持一致。
+      const message = '配置还没加载完，请稍候再保存'
+      useInterviewStore.getState().setToastMessage(message)
+      return { ok: false, error: message }
+    }
     if (savingRef.current) return { ok: false, error: '语音配置正在保存，请稍候' }
     savingRef.current = true
     setSaving(true)
@@ -392,8 +413,18 @@ export default function SpeechTab({ variant = 'engines' }: { variant?: 'engines'
   const credentialConfigured = (provider: string): boolean => {
     if (provider === 'whisper') return true
     if (provider === 'funasr') return true
-    if (provider === 'doubao') return !!(form.doubao_stt_api_key || (form.doubao_stt_app_id && form.doubao_stt_access_token))
-    if (provider === 'generic') return !!(form.generic_stt_api_base_url && form.generic_stt_api_key && form.generic_stt_model)
+    if (provider === 'doubao')
+      return !!(
+        form.doubao_stt_api_key ||
+        form.doubao_stt_api_key_set ||
+        (form.doubao_stt_app_id && (form.doubao_stt_access_token || form.doubao_stt_access_token_set))
+      )
+    if (provider === 'generic')
+      return !!(
+        form.generic_stt_api_base_url &&
+        (form.generic_stt_api_key || form.generic_stt_api_key_set) &&
+        form.generic_stt_model
+      )
     return false
   }
 
@@ -648,13 +679,13 @@ export default function SpeechTab({ variant = 'engines' }: { variant?: 'engines'
         {form.stt_provider === 'doubao' && (
           <>
             <Field label="API Key（新版控制台）" hint="优先使用；火山引擎新版控制台 API Key 管理中获取">
-              <input type="text" value={form.doubao_stt_api_key} onChange={(e) => setForm({ ...form, doubao_stt_api_key: e.target.value })} placeholder="填入 API Key（UUID 格式）" className="input-field" />
+              <input type="text" value={form.doubao_stt_api_key} onChange={(e) => setForm({ ...form, doubao_stt_api_key: e.target.value })} placeholder={form.doubao_stt_api_key_set ? "已配置（留空保持不变）" : "填入 API Key（UUID 格式）"} className="input-field" />
             </Field>
             <Field label="App ID（旧版控制台）" hint="使用旧版控制台时填写，新版无需填">
               <input type="text" value={form.doubao_stt_app_id} onChange={(e) => setForm({ ...form, doubao_stt_app_id: e.target.value })} placeholder="如：123456789" className="input-field" />
             </Field>
             <Field label="Access Token（旧版控制台）" hint="使用旧版控制台时填写，新版无需填">
-              <input type="text" value={form.doubao_stt_access_token} onChange={(e) => setForm({ ...form, doubao_stt_access_token: e.target.value })} placeholder="填入 Access Token" className="input-field" />
+              <input type="text" value={form.doubao_stt_access_token} onChange={(e) => setForm({ ...form, doubao_stt_access_token: e.target.value })} placeholder={form.doubao_stt_access_token_set ? "已配置（留空保持不变）" : "填入 Access Token"} className="input-field" />
             </Field>
             <Field label="Resource ID" hint="默认为流式语音识别 1.0 小时版">
               <input type="text" value={form.doubao_stt_resource_id} onChange={(e) => setForm({ ...form, doubao_stt_resource_id: e.target.value })} className="input-field" />
@@ -671,13 +702,13 @@ export default function SpeechTab({ variant = 'engines' }: { variant?: 'engines'
               <input type="text" value={form.generic_stt_api_base_url} onChange={(e) => setForm({ ...form, generic_stt_api_base_url: e.target.value })} placeholder="https://.../v1" className="input-field" />
             </Field>
             <Field label="API Key" hint="Bearer token">
-              <input type="text" value={form.generic_stt_api_key} onChange={(e) => setForm({ ...form, generic_stt_api_key: e.target.value })} placeholder="填入 API Key" className="input-field" />
+              <input type="text" value={form.generic_stt_api_key} onChange={(e) => setForm({ ...form, generic_stt_api_key: e.target.value })} placeholder={form.generic_stt_api_key_set ? "已配置（留空保持不变）" : "填入 API Key"} className="input-field" />
             </Field>
             <Field label="Model" hint="例如 whisper-1 / qwen-audio-asr / 供应商模型名">
               <input type="text" value={form.generic_stt_model} onChange={(e) => setForm({ ...form, generic_stt_model: e.target.value })} placeholder="模型名" className="input-field" />
             </Field>
             <Field label="自定义 Header（可选）" hint='JSON {"Key":"Value"} 或每行 Key: Value，追加到请求头'>
-              <textarea value={form.generic_stt_custom_headers} onChange={(e) => setForm({ ...form, generic_stt_custom_headers: e.target.value })} placeholder='{"X-Custom-Header": "value"}&#10;或&#10;X-Custom-Header: value' rows={3} className="input-field min-h-[66px] resize-y font-mono text-xs" />
+              <textarea value={form.generic_stt_custom_headers} onChange={(e) => setForm({ ...form, generic_stt_custom_headers: e.target.value })} placeholder={form.generic_stt_custom_headers_set ? '已配置（留空保持不变）' : '{"X-Custom-Header": "value"}&#10;或&#10;X-Custom-Header: value'} rows={3} className="input-field min-h-[66px] resize-y font-mono text-xs" />
             </Field>
           </>
         )}

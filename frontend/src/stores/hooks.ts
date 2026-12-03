@@ -48,6 +48,7 @@ export const useInterview = makeShallowHook((s) => ({
   appendAnswerChunk: s.appendAnswerChunk,
   finalizeAnswer: s.finalizeAnswer,
   cancelAnswer: s.cancelAnswer,
+  discardAnswer: s.discardAnswer,
   setVisionVerify: s.setVisionVerify,
   setInitData: s.setInitData,
   clearSession: s.clearSession,

@@ -93,12 +93,12 @@ def test_build_asr_question_group_text_dedupes_and_keeps_followups():
 
 def test_build_asr_question_group_text_drops_low_value_followup_tails():
     text = stt.build_asr_question_group_text([
-        "您在去年10月还在虾皮时期现在还在吗",
+        "您在上一家公司时期现在还在吗",
         "因为这个",
         "和",
     ])
 
-    assert text == "您在去年10月还在虾皮时期现在还在吗"
+    assert text == "您在上一家公司时期现在还在吗"
 
 
 def test_classify_asr_question_candidate_ignores_short_non_question_fragments():
@@ -189,9 +189,14 @@ def test_mark_seq_skipped_unblocks_later_commits():
     assert assist_router._next_commit_seq == 2
 
 
-def test_pick_model_index_prefers_non_physical_busy_model_for_asr(
+def test_pick_model_index_keeps_active_model_even_when_avoided(
     monkeypatch: pytest.MonkeyPatch,
 ):
+    """主模型钉死后，「物理忙」不再需要让路。
+
+    同一模型可以并发之后，为忙碌而切走没有收益，只会让同一场面试的答案风格
+    来回切换。avoid_models 仍保留，但只在同层候选里决定顺序。
+    """
     class FakeCfg:
         def __init__(self):
             self.models = [
@@ -210,7 +215,42 @@ def test_pick_model_index_prefers_non_physical_busy_model_for_asr(
     task = ("最新问题", None, False, "conversation_mic", {"origin": "asr", "asr_turn_id": 2})
     picked = assist_router.pick_model_index(task, busy=set(), avoid_models={2})
 
-    assert picked == 0
+    assert picked == 2
+
+
+def test_avoid_models_no_longer_changes_selection(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """avoid_models 已退化为兼容参数：不再影响选型。
+
+    背景：avoid 原本用来让 ASR 题避让「物理忙」的模型，但同模型并发上线后
+    busy 不再是风险，最后那一轮 `lambda: True` 兜底又把 avoid 完全抹平，
+    留着只会让人误以为它在生效。这里锁住「传了也不影响结果」。
+    """
+    class FakeCfg:
+        def __init__(self):
+            self.models = [
+                SimpleNamespace(enabled=True, api_key="k0", supports_vision=False),
+                SimpleNamespace(enabled=True, api_key="k1", supports_vision=False),
+                SimpleNamespace(enabled=True, api_key="k2", supports_vision=False),
+            ]
+            self.active_model = 2
+
+        def get_active_model(self):
+            return self.models[self.active_model]
+
+    monkeypatch.setattr(assist_router, "get_config", lambda: FakeCfg())
+    monkeypatch.setattr(
+        assist_router,
+        "get_model_health",
+        lambda index: "error" if index == 2 else "ok",
+    )
+
+    task = ("最新问题", None, False, "conversation_mic", {"origin": "asr", "asr_turn_id": 2})
+    picked_with_avoid = assist_router.pick_model_index(task, busy=set(), avoid_models={0})
+    picked_without_avoid = assist_router.pick_model_index(task, busy=set())
+
+    assert picked_with_avoid == picked_without_avoid == 0
 
 
 def test_is_high_churn_asr_submission_respects_toggle_and_recent_activity():
@@ -281,7 +321,7 @@ def test_build_system_prompt_includes_high_churn_short_answer_instructions():
 
     assert "高 churn 模式" not in normal
     assert "高 churn 模式" in short
-    assert "80-180" in short
+    assert "80-200" in short
     assert "输入判定三档 ladder" in normal
     assert "输入判定三档 ladder" in short
     assert "追问连贯规则" in short

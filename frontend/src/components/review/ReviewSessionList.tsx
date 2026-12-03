@@ -542,6 +542,28 @@ function ReviewZeroState({
   )
 }
 
+const MANUAL_IMPORT_DRAFT_KEY = 'review_manual_import_draft_v1'
+const EMPTY_MANUAL_DRAFT = { title: '', company: '', role: '', transcript: '' }
+
+/** 手动导入的草稿存 sessionStorage：面板切走（点「配置」/收起导入/创建后列表刷新）
+ *  会被卸载，而 transcript 往往是用户粘的整场面试文本，丢了就是重贴一遍。 */
+function readManualImportDraft() {
+  try {
+    const raw = sessionStorage.getItem(MANUAL_IMPORT_DRAFT_KEY)
+    if (!raw) return { ...EMPTY_MANUAL_DRAFT }
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const pick = (value: unknown) => (typeof value === 'string' ? value : '')
+    return {
+      title: pick(parsed.title),
+      company: pick(parsed.company),
+      role: pick(parsed.role),
+      transcript: pick(parsed.transcript),
+    }
+  } catch {
+    return { ...EMPTY_MANUAL_DRAFT }
+  }
+}
+
 function ManualImportPanel({
   onCreated,
   onToast,
@@ -549,14 +571,20 @@ function ManualImportPanel({
   onCreated: (sessionId: number) => void
   onToast: (message: string | null) => void
 }) {
-  const [form, setForm] = useState({
-    title: '',
-    company: '',
-    role: '',
-    transcript: '',
-  })
+  const [form, setForm] = useState(readManualImportDraft)
   const [submitting, setSubmitting] = useState(false)
   const submittingRef = useRef(false)
+
+  useEffect(() => {
+    const blank = form.title === '' && form.company === '' && form.role === '' && form.transcript === ''
+    try {
+      // 全空就当没草稿：否则创建成功后再打开，里面躺一条空的「草稿」记录
+      if (blank) sessionStorage.removeItem(MANUAL_IMPORT_DRAFT_KEY)
+      else sessionStorage.setItem(MANUAL_IMPORT_DRAFT_KEY, JSON.stringify(form))
+    } catch {
+      // 存不进去不影响本次填写，只是切走会丢
+    }
+  }, [form])
 
   const canSubmit = form.transcript.trim().length >= 12
 
@@ -574,6 +602,8 @@ function ManualImportPanel({
         analyze: true,
       })
       onToast('已创建手动复盘，并开始分析')
+      // 置空即可：上面的 effect 会顺手把草稿从 sessionStorage 删掉
+      setForm({ ...EMPTY_MANUAL_DRAFT })
       onCreated(result.session_id)
     } catch (err) {
       onToast(getErrorMessage(err, '创建手动复盘失败'))

@@ -22,6 +22,8 @@ export function useInterviewWS(active = true) {
   const reconnectTimer = useRef<number | null>(null)
   const reconnectAttempts = useRef(0)
   const shouldReconnect = useRef(true)
+  // 上一次已提示的 stt 错误（provider::文案），用于去重
+  const lastSttErrorRef = useRef('')
   const lastServerPongAt = useRef(0)
 
   const scheduleReconnect = () => {
@@ -120,6 +122,10 @@ export function useInterviewWS(active = true) {
         break
       case 'transcription':
         s.addTranscription(msg.text as string)
+        s.setInterviewerPartial('')
+        break
+      case 'interviewer_partial':
+        s.setInterviewerPartial(msg.text as string)
         break
       case 'candidate_transcription':
         s.addCandidateTranscription(msg.text as string, {
@@ -129,6 +135,10 @@ export function useInterviewWS(active = true) {
         break
       case 'session_cleared':
         s.clearSession()
+        break
+      case 'job_description':
+        // 多窗口同步：另一窗口改了 JD，这里跟着更新（会话级，clearSession 会清空）
+        s.setJobDescription((msg.value as string) ?? '')
         break
       case 'answer_start':
         if (msg.exam_preflight_id) return
@@ -161,6 +171,11 @@ export function useInterviewWS(active = true) {
         if (msg.exam_preflight_id) return
         s.cancelAnswer(msg.id as string)
         break
+      case 'answer_suppressed':
+        // 后端判定为「在听呢」级应答：整条撤掉，不当成一次问答留在时间线上。
+        if (msg.exam_preflight_id) return
+        s.discardAnswer(msg.id as string)
+        break
       case 'answer_error':
         if (msg.exam_preflight_id) return
         {
@@ -185,9 +200,22 @@ export function useInterviewWS(active = true) {
           )
         }
         break
-      case 'stt_status':
+      case 'stt_status': {
         s.setSttStatus((msg.loaded as boolean) ?? false, (msg.loading as boolean) ?? false, msg.provider as string | undefined)
+        // 加载失败必须让用户看见：否则「麦克风在录、转写永远是空」且毫无提示。
+        // 同一文案只提示一次（加载失败会每段音频重试并重复广播），恢复后清空。
+        const sttError = msg.error as string | undefined
+        if (sttError) {
+          const key = `${msg.provider as string | undefined}::${sttError}`
+          if (key !== lastSttErrorRef.current) {
+            lastSttErrorRef.current = key
+            s.pushToast(`语音识别引擎不可用：${sttError}`, 'warn')
+          }
+        } else {
+          lastSttErrorRef.current = ''
+        }
         break
+      }
       case 'candidate_asr_status':
         s.setCandidateSttStatus(
           (msg.loaded as boolean) ?? false,

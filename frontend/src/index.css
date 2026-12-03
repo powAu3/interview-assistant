@@ -715,13 +715,26 @@ code, pre, .font-mono {
 
 .ov-root--prompt .ov-answer {
   flex: 0 1 auto;
+  /* 换行边界唯一化：answer 钳制到完整 VAR（含自身 8px 水平 padding），stack 钳到
+     VAR-8px = answer 内容盒——stack 永远精确装进内容盒，行尾不被 overflow-x:hidden
+     裁切；三级（shell/answer/stack）测量值=布局值，窗口尺寸稳定。
+     （此前 answer 也减 8px，stack 比内容盒宽 8px，行尾仍被裁 ~4px） */
   width: max-content;
   min-width: 0;
   max-width: var(--ov-prompt-max-width, 804px);
   max-height: min(408px, calc(100vh - 8px));
   padding: 2px 4px;
   line-height: 1.5;
-  scrollbar-gutter: stable;
+  /* 提词模式隐藏滚动条：透明悬浮窗上白色细滚动条会显示成一条“白条条”
+     （rgba 白 thumb，内容溢出时才出现）。滚轮/自动跟随滚动不受影响；
+     溢出时的可视高度由 InterviewOverlay 按行高整行对齐（避免底边切半个字）。 */
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.ov-root--prompt .ov-answer::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 .ov-shell--nobg .ov-answer,
@@ -731,9 +744,6 @@ code, pre, .font-mono {
     0 0 1px rgba(0, 0, 0, 0.95),
     0 1px 3px rgba(0, 0, 0, 0.92),
     0 2px 12px rgba(0, 0, 0, 0.6);
-}
-.ov-shell--nobg .ov-answer::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.35);
 }
 
 .ov-root--focus {
@@ -808,6 +818,10 @@ code, pre, .font-mono {
 
 .ov-focus-tool--busy {
   opacity: 0.68;
+}
+
+.ov-focus-tool--active {
+  color: rgba(37, 99, 235, 0.92);
 }
 
 .ov-focus-tool kbd {
@@ -1076,7 +1090,9 @@ code, pre, .font-mono {
 .ov-root--prompt .ov-answer-stack {
   display: inline-flex;
   width: max-content;
-  max-width: var(--ov-prompt-max-width, 804px);
+  /* = answer 水平 padding（4px×2）：文字栈恰好装进 answer 内容盒，
+     换行边界唯一（窗口量宽稳定），行尾完整 */
+  max-width: calc(var(--ov-prompt-max-width, 804px) - 8px);
   flex-direction: column;
   align-items: flex-start;
 }

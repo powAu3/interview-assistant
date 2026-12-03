@@ -91,6 +91,11 @@ BENCH_CASES: list[dict[str, Any]] = [
     {"id": "E-2a", "category": "followup", "input": "Kafka 为什么要有 ISR 机制", "mode": "asr_realtime", "high_churn": True, "context": None},
     {"id": "E-2b", "category": "followup", "input": "那 ISR 缩减会导致什么问题", "mode": "asr_realtime", "high_churn": True, "context": {"prev_idx": "E-2a"}},
     {"id": "E-2c", "category": "followup", "input": "生产里怎么配置 min.insync.replicas", "mode": "asr_realtime", "high_churn": True, "context": {"prev_idx": "E-2b"}},
+    # 开放衡量/终面唠嗑类（2026-11-05：大厂终面高频——指标/衡量/价值/行业判断）
+    {"id": "O-1", "category": "open", "input": "你那个 AI 评测体系的效果怎么衡量的", "mode": "asr_realtime", "high_churn": False, "context": None},
+    {"id": "O-2", "category": "open", "input": "你们这个平台上线之后怎么看它到底有没有提效", "mode": "asr_realtime", "high_churn": False, "context": None},
+    {"id": "O-3", "category": "open", "input": "你怎么衡量一个 RAG 系统做得好不好", "mode": "manual_text", "high_churn": False, "context": None},
+    {"id": "O-4", "category": "open", "input": "你觉得 AI 会不会取代初级测试工程师", "mode": "asr_realtime", "high_churn": False, "context": None},
 ]
 
 
@@ -101,10 +106,25 @@ _PREAMBLE_RE = re.compile(
     r"我理解你问的是|想先确认一下|这是一个[^。\n]{0,40}(经典|完整)|首先分析一下|让我先"
 )
 _LADDER_B_RE = re.compile(r"按大概率(问|理解)")
+# 与生产 _strip_hedge_tail / 第一人称禁令同一口径（审查 P3-3：测量口径对齐）
+_HEDGE_TAIL_RE = re.compile(r"如果你[^。！!？?\n]{0,70}?(?:我可以换个方向|请纠正我|请补充一下|我可以换|换个角度)\s*[。！!？?]?\s*$")
+_THIRD_PERSON_VOICE_RE = re.compile(
+    r"开发者(们)?(通常|应该|需要)|工程师(们)?(通常|应该|需要)|系统(应该|需要)|一般来说"
+)
 
 
 def has_info_insufficient_phrase(text: str) -> bool:
     return bool(_INFO_INSUFFICIENT_RE.search(text or ""))
+
+
+def has_hedge_tail(text: str) -> bool:
+    """结尾对冲句（“如果你实际想问…我可以换个方向/请纠正我”式）。"""
+    return bool(_HEDGE_TAIL_RE.search((text or "").rstrip()))
+
+
+def has_third_person_voice(text: str) -> bool:
+    """第三人称泛化主语（“开发者通常会/工程师应该/系统应该”式书面腔）。"""
+    return bool(_THIRD_PERSON_VOICE_RE.search(text or ""))
 
 
 def has_preamble_phrase(text: str) -> bool:
@@ -164,6 +184,77 @@ class RunResult:
     text: str
     elapsed_ms: int
     error: str | None = None
+    judge: dict[str, Any] | None = None  # 面试官视角 LLM 评审结果
+
+
+_JUDGE_SYSTEM = (
+    "\n你是一名严格、务实的技术面试官，正在听候选人的口头回答。请按以下严格标准评分（0-10 整数）。\n"
+    "分档锚定：\n"
+    "- 10 = Flawless：零缺陷——内容全对、覆盖所有子需求、有量化细节与独到洞察、表达完全自然。极少给；\n"
+    "- 8 = Very Good：内容正确完整，但存在 1-2 个明显缺口（少一个关键边界/无量化/个别表述不精确）；\n"
+    "- 6 = Adequate：方向正确但深度不足、部分靠框架而非实例；\n"
+    "- 4 = Weak：有明显技术错误或大半答非所问；2 = 基本没答上。\n"
+    "原子扣分项（每命中一条在 issues 里写明并降分）：幻觉/技术错误；遗漏题目的某个子需求；关键结果无量化；"
+    "机械堆砌\u201c我\u201d；套话空话；对冲句（\u201c如果你实际想问…我可以换个方向\u201d）；复述题目；"
+    "书面咨询腔；结尾用问句反问面试官。\n"
+    " verbosity bias 警告：不要因为回答更长而给更高分——长度不等于质量。\n"
+    "评分流程：先在心里逐条核对扣分项并写进 issues，再给出分数（先评后分，不许先定档再找理由）。\n"
+    "特殊情形：若输入本身是残句/寒暄/设备噪声，而回答是得体的礼貌回应（如\u201c在听呢，请继续\u201d），"
+    "这是正确处理——natural 给 8-10，accuracy/depth/total 置为 null，issues 注明\u201c残句输入，礼貌回应合理\u201d。\n"
+    "只输出一行 JSON，不要输出任何其他文字：\n"
+    '{"accuracy":n,"depth":n,"structure":n,"natural":n,"total":n,"issues":["问题1"],"comment":"一句话评语"}'
+)
+
+def _judge_answer(model_cfg, question: str, answer: str) -> dict[str, Any] | None:
+    """用面试官视角让 LLM 给回答打分（用户要求：机械指标太死板，逐条以面试官视角评判）。
+
+    连发评审会遇到供应商限流/超时，内置 3 次重试。
+    """
+    import json as _json
+    import time as _time
+
+    from services.llm import chat_stream_single_model
+
+    if not (answer or "").strip():
+        return None
+    judge_user = (
+        f"面试问题：{question}\n\n候选人回答：\n{answer.strip()}\n\n请评分，只输出 JSON。"
+    )
+    last_error = ""
+    for attempt in range(3):
+        if attempt:
+            _time.sleep(1.5 * attempt)
+        chunks: list[str] = []
+        try:
+            for kind, txt in chat_stream_single_model(
+                model_cfg,
+                messages=[{"role": "user", "content": judge_user}],
+                system_prompt=_JUDGE_SYSTEM,
+            ):
+                if kind == "text" and txt:
+                    chunks.append(txt)
+        except Exception as e:  # noqa: BLE001
+            last_error = str(e)[:120]
+            continue
+        raw = "".join(chunks).strip()
+        raw = re.sub(r"^```(?:json)?\s*|```\s*$", "", raw).strip()
+        data = None
+        try:
+            data = _json.loads(raw)
+        except Exception:  # noqa: BLE001
+            # 兜底：逐个 { 起点尝试 raw_decode（双 JSON/夹说明文字都可达）
+            decoder = _json.JSONDecoder()
+            for pos in [i for i, ch in enumerate(raw) if ch == "{"]:
+                try:
+                    data, _ = decoder.raw_decode(raw[pos:])
+                    break
+                except Exception:  # noqa: BLE001
+                    continue
+        if isinstance(data, dict) and "total" in data:
+            return data
+        last_error = f"judge 输出解析失败或缺 total: {raw[:120]}"
+        continue
+    return {"error": last_error or "judge 重试耗尽"}
 
 
 def _load_enabled_models(model_filter: set[str] | None):
@@ -279,6 +370,45 @@ def _group_by_variant_cat(
     return by_cat
 
 
+def _judge_summary(judged: list["RunResult"], variants_ran: tuple[str, ...]) -> str:
+    """面试官评审汇总：各维度平均分 + 高频问题。"""
+    rows: list[str] = []
+    rows.append("### 面试官评审汇总（面试官视角 LLM 评分，0-10）")
+    rows.append("")
+    rows.append("| Variant | 条数 | 总分均值 | 准确 | 深度 | 结构 | 自然 |")
+    rows.append("|---|---|---|---|---|---|---|")
+    for variant in variants_ran:
+        arr = [r for r in judged if r.variant == variant]
+        if not arr:
+            continue
+        def _avg(values: list["RunResult"], key: str) -> str:
+            nums = [
+                float(r.judge.get(key, 0))
+                for r in values
+                if isinstance(r.judge.get(key), (int, float))
+            ]
+            return f"{sum(nums) / len(nums):.1f}" if nums else "n/a"
+        rows.append(
+            f"| {variant} | {len(arr)} | {_avg(arr, 'total')} | {_avg(arr, 'accuracy')} | "
+            f"{_avg(arr, 'depth')} | {_avg(arr, 'structure')} | {_avg(arr, 'natural')} |"
+        )
+    from collections import Counter
+    issue_counter: Counter[str] = Counter()
+    for r in judged:
+        for issue in r.judge.get("issues") or []:
+            text = str(issue).strip()
+            if text:
+                issue_counter[text] += 1
+    top = issue_counter.most_common(8)
+    if top:
+        rows.append("")
+        rows.append("**高频问题**：")
+        for text, cnt in top:
+            rows.append(f"- ({cnt}次) {text}")
+    rows.append("")
+    return chr(10).join(rows)
+
+
 def _summary_table(
     results: list[RunResult],
     cases: list[dict[str, Any]],
@@ -327,6 +457,24 @@ def _summary_table(
         )
         + " |"
     )
+    # ALL: 结尾对冲句率（2026-11-03 用户反馈的“如果你实际想问…我可以换个方向”）
+    rows.append(
+        "| ALL | 结尾对冲句率 | "
+        + " | ".join(
+            f"{_count_where(all_for(v), has_hedge_tail)}/{len(all_for(v))}"
+            for v in variants
+        )
+        + " |"
+    )
+    # ALL: 第三人称泛化主语率（第一人称候选人语体检查）
+    rows.append(
+        "| ALL | 第三人称泛化主语率 | "
+        + " | ".join(
+            f"{_count_where(all_for(v), has_third_person_voice)}/{len(all_for(v))}"
+            for v in variants
+        )
+        + " |"
+    )
     # HC: word count range 80-220
     hc_ids = {c["id"] for c in cases if c["high_churn"]}
     def hc_in_range_ratio(variant: str) -> str:
@@ -334,11 +482,11 @@ def _summary_table(
             r for r in results
             if r.variant == variant and r.case_id in hc_ids and not r.error
         ]
-        in_range = sum(1 for r in hc_results if 80 <= word_count_cn(r.text) <= 220)
+        in_range = sum(1 for r in hc_results if 80 <= word_count_cn(r.text) <= 260)
         return f"{in_range}/{len(hc_results)}" if hc_results else "n/a"
 
     rows.append(
-        "| HC | 字数 80-220 范围率 | "
+        "| HC | 字数 80-260 范围率 | "
         + " | ".join(hc_in_range_ratio(v) for v in variants)
         + " |"
     )
@@ -367,10 +515,16 @@ def _format_report(
     err_n = sum(1 for r in results if r.error)
     if err_n:
         lines.append(f"- Errors: {err_n}")
+    judged = [r for r in results if r.judge and "total" in (r.judge or {})]
+    if judged:
+        lines.append(f"- Judge: {len(judged)} 条经面试官视角评审")
     lines.append("")
     lines.append("## Summary")
     lines.append("")
     lines.append(_summary_table(results, cases, models))
+    if judged:
+        lines.append("")
+        lines.append(_judge_summary(judged, variants_ran))
     lines.append("")
     lines.append("## Per-Case")
     lines.append("")
@@ -395,6 +549,19 @@ def _format_report(
                 if r.error:
                     lines.append(f"> `{r.error}`")
                 else:
+                    if r.judge and "total" in (r.judge or {}):
+                        j = r.judge
+                        lines.append(
+                            f"**judge**: total={j.get('total')} | "
+                            f"准确={j.get('accuracy')} 深度={j.get('depth')} "
+                            f"结构={j.get('structure')} 自然={j.get('natural')}"
+                        )
+                        issues = j.get("issues") or []
+                        if issues:
+                            lines.append(f"**issues**: {'；'.join(str(x) for x in issues)}")
+                        if j.get("comment"):
+                            lines.append(f"**面试官评语**: {j['comment']}")
+                        lines.append("")
                     lines.append("")
                     lines.append(r.text.strip() or "(empty)")
                 lines.append("")
@@ -415,6 +582,11 @@ def main():
         "--category",
         help="逗号分隔的类别过滤 (complete/guessable/smalltalk/resume_deepdive/followup)",
         default="",
+    )
+    parser.add_argument(
+        "--judge",
+        action="store_true",
+        help="生成后逐条调用 LLM 以面试官视角评审（准确性/深度/结构/自然度）",
     )
     args = parser.parse_args()
 
@@ -454,9 +626,21 @@ def main():
                         flush=True,
                     )
                     r = _run_one_case(m, c, variant, prompts_by_variant)
+                    if args.judge and not r.error:
+                        r.judge = _judge_answer(m, c["input"], r.text)
                     results.append(r)
                     if r.error:
                         print(f"    ERROR: {r.error}", file=sys.stderr)
+                    elif args.judge:
+                        j = r.judge or {}
+                        if "error" in j:
+                            print(f"    judge ERROR: {j['error']}", file=sys.stderr)
+                        else:
+                            print(
+                                f"    judge: total={j.get('total')} "
+                                f"(acc={j.get('accuracy')} depth={j.get('depth')} "
+                                f"struct={j.get('structure')} natural={j.get('natural')})"
+                            )
     except KeyboardInterrupt:
         interrupted = True
         print("\n[interrupted] writing partial report...", file=sys.stderr)

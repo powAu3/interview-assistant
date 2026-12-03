@@ -313,11 +313,54 @@ export default function ApplicationsTable({
     [current, draft],
   )
 
+  const draftRef = useRef<EditorDraft | null>(null)
+  draftRef.current = draft
+  // 上一次见到的服务端记录：合并时用它当基线，才能区分「用户改的」和「别处改的」
+  const lastServerRef = useRef<Application | null>(null)
+
   useEffect(() => {
+    const prevServer = lastServerRef.current
+    const nextId = current?.id ?? null
+    const idChanged = nextId !== (prevServer?.id ?? null)
+    if (!idChanged && current && prevServer && draftRef.current) {
+      const local = draftRef.current
+      // 「用户真正改过的字段」必须以上一次的服务端值为基线来算。
+      // 直接拿草稿跟当前服务端比是错的：服务端在别处改了什么（看板拖拽改阶段、
+      // 补了备注），那个字段也会显得"有差异"，于是被当成用户编辑、反而把旧值
+      // 写回去（还会在下次保存时覆盖别人的修改）。
+      const userEdited = buildPatch(prevServer, local)
+      if (Object.keys(userEdited).length > 0) {
+        const server = createDraft(current)
+        const merged: EditorDraft = {
+          company: 'company' in userEdited ? local.company : server.company,
+          position: 'position' in userEdited ? local.position : server.position,
+          city: 'city' in userEdited ? local.city : server.city,
+          stage: 'stage' in userEdited ? local.stage : server.stage,
+          appliedAtInput:
+            'applied_at' in userEdited ? local.appliedAtInput : server.appliedAtInput,
+          nextFollowupInput:
+            'next_followup_at' in userEdited
+              ? local.nextFollowupInput
+              : server.nextFollowupInput,
+          notes: 'notes' in userEdited ? local.notes : server.notes,
+          todoText: 'todos' in userEdited ? local.todoText : server.todoText,
+        }
+        const changed = (Object.keys(merged) as (keyof EditorDraft)[]).some(
+          (key) => merged[key] !== local[key],
+        )
+        // 服务端这次没动过任何本地字段时，合并结果与本地一致，不必 setState
+        if (changed) setDraft(merged)
+        lastServerRef.current = current
+        return
+      }
+    }
+    lastServerRef.current = current
     setDraft(current ? createDraft(current) : null)
-    setSaveNotice(null)
     setEditCoreOpen(false)
     setExtrasOpen(false)
+    // 只切行才清提示：保存成功本身也会改 updated_at，无条件清会把
+    // 刚弹出来的「已保存」立刻抹掉
+    if (idChanged) setSaveNotice(null)
   }, [current?.id, current?.updated_at])
 
   useEffect(() => {
@@ -415,12 +458,21 @@ export default function ApplicationsTable({
   }, [current, draft, onPatch, patch])
 
   const handleSelect = useCallback((id: number, focusDetail = false) => {
+    // 切行会重建 draft：有未保存编辑时先确认，否则内存里的改动无声消失
+    if (
+      current &&
+      current.id !== id &&
+      Object.keys(patch).length > 0 &&
+      !window.confirm('当前记录的修改还没保存，切换后会丢失。继续？')
+    ) {
+      return
+    }
     if (focusDetail && compactDetailLayout) {
       setMobileDetailOpen(true)
     }
     if (focusDetail) setPendingDetailFocusId(id)
     onSelect(id)
-  }, [compactDetailLayout, onSelect])
+  }, [compactDetailLayout, onSelect, current, patch])
 
   const currentOffer = current ? offerByAppId.get(current.id) : undefined
   const corePatch = useMemo(() => pickPatchKeys(patch, CORE_PATCH_KEYS), [patch])

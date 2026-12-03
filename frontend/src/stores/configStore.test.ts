@@ -290,3 +290,37 @@ describe('configStore transcription windows', () => {
     })
   })
 })
+
+describe('configStore answer suppression', () => {
+  beforeEach(() => {
+    useInterviewStore.setState({
+      qaPairs: [],
+      streamingIds: [],
+      currentStreamingId: null,
+    } as any)
+  })
+
+  it('drops the whole qa pair when an ack-only answer is suppressed', () => {
+    const store = useInterviewStore.getState()
+
+    store.startAnswer('qa-noise', '嗯没有没有OK')
+    store.startAnswer('qa-real', 'Redis 持久化讲一下')
+    store.discardAnswer('qa-noise')
+
+    const state = useInterviewStore.getState()
+    expect(state.qaPairs.map((qa) => qa.id)).toEqual(['qa-real'])
+    expect(state.streamingIds).toEqual(['qa-real'])
+    expect(state.currentStreamingId).toBe('qa-real')
+  })
+
+  it('keeps cancelled answers visible instead of dropping them', () => {
+    const store = useInterviewStore.getState()
+
+    store.startAnswer('qa-cancelled', '介绍索引')
+    store.cancelAnswer('qa-cancelled')
+
+    const state = useInterviewStore.getState()
+    expect(state.qaPairs.map((qa) => qa.id)).toEqual(['qa-cancelled'])
+    expect(state.qaPairs[0].status).toBe('cancelled')
+  })
+})
