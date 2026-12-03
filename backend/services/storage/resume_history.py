@@ -5,16 +5,20 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import threading
 import time
 import uuid
-from typing import Any, Optional
+from contextlib import contextmanager
+from typing import Any, Iterator, Optional
 
 from core.config import get_config, update_config
 from services.resume import parse_resume_bytes, summarize_resume
 from services.storage.paths import data_dir, sqlite_path
+
+logger = logging.getLogger(__name__)
 
 MAX_ENTRIES = 10
 # 单次上传字节数上限。Router 层 (api.common.router) 也以此为流式校验阈值,
@@ -22,6 +26,25 @@ MAX_ENTRIES = 10
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 DB_PATH = sqlite_path("resume_history.db")
 _db_lock = threading.Lock()
+
+# 进程内缓存：resume_active_history_id -> 摘要文本。
+# answer_worker 每题都会调 ensure_active_resume_loaded()，未命中时会同步开 SQLite
+# 并做 PRAGMA/列检查（再叠一次 update_config() 全量重写 config.json，持 _config_lock，
+# 会阻塞采集线程每 100ms 的 get_config）。缓存让「摘要为空/坏配置」这种状态不再
+# 每题开库重查；有摘要时命中后立刻把 resume_text 补回配置，下一次走 resume_text
+# 提前返回，同样是零 IO。
+# value 为 "" 表示「已确认该条没有可用摘要」（负缓存），避免坏配置每题重查。
+_active_summary_cache: dict[int, str] = {}
+_cache_lock = threading.Lock()
+
+
+def _invalidate_active_cache(entry_id: Optional[int] = None) -> None:
+    """写操作后失效缓存。entry_id 为 None 表示整体清空（切换 / 批量删除场景）。"""
+    with _cache_lock:
+        if entry_id is None:
+            _active_summary_cache.clear()
+        else:
+            _active_summary_cache.pop(int(entry_id), None)
 
 
 def _uploads_dir() -> str:
@@ -58,9 +81,21 @@ def _conn() -> sqlite3.Connection:
     return conn
 
 
+@contextmanager
+def _db_conn() -> Iterator[sqlite3.Connection]:
+    """统一连接生命周期：任何路径（含异常）都保证 close，避免 SQLite 句柄泄漏。
+
+    注意：_conn() 自身可能抛错，此时 conn 尚未建立，不需要关闭。
+    """
+    conn = _conn()
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
 def init_db() -> None:
-    with _db_lock:
-        conn = _conn()
+    with _db_lock, _db_conn() as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS resume_entries (
@@ -78,7 +113,6 @@ def init_db() -> None:
         )
         _migrate_add_resume_summary(conn)
         conn.commit()
-        conn.close()
 
 
 def _migrate_add_resume_summary(conn: sqlite3.Connection) -> None:
@@ -118,6 +152,8 @@ def _clear_config_if_active(entry_id: int) -> None:
     cfg = get_config()
     if cfg.resume_active_history_id == entry_id:
         update_config({"resume_text": None, "resume_active_history_id": None})
+    # 该条被删除（删除/淘汰）或已从激活位摘除，缓存必然失效
+    _invalidate_active_cache(int(entry_id))
 
 
 def _evict_excess(conn: sqlite3.Connection) -> None:
@@ -157,22 +193,18 @@ def list_entries() -> list[dict[str, Any]]:
     """按 last_used_at 升序：旧在上、新在下。"""
     cfg = get_config()
     active_id = cfg.resume_active_history_id
-    with _db_lock:
-        conn = _conn()
+    with _db_lock, _db_conn() as conn:
         rows = conn.execute(
             "SELECT * FROM resume_entries ORDER BY last_used_at ASC, id ASC"
         ).fetchall()
-        conn.close()
     return [_row_to_item(r, active_id) for r in rows]
 
 
 def get_filename_for_id(entry_id: int) -> Optional[str]:
-    with _db_lock:
-        conn = _conn()
+    with _db_lock, _db_conn() as conn:
         row = conn.execute(
             "SELECT original_filename FROM resume_entries WHERE id = ?", (entry_id,)
         ).fetchone()
-        conn.close()
     return row["original_filename"] if row else None
 
 
@@ -210,8 +242,7 @@ def add_upload(content: bytes, original_filename: str) -> dict[str, Any]:
         parse_error = str(e)[:500]
 
     history_id: int
-    with _db_lock:
-        conn = _conn()
+    with _db_lock, _db_conn() as conn:
         try:
             conn.execute(
                 """
@@ -238,14 +269,12 @@ def add_upload(content: bytes, original_filename: str) -> dict[str, Any]:
             conn.commit()
         except Exception:
             conn.rollback()
-            conn.close()
             try:
                 if os.path.isfile(disk_path):
                     os.unlink(disk_path)
             except OSError:
                 pass
             raise
-        conn.close()
 
     result = {
         "ok": True,
@@ -256,6 +285,9 @@ def add_upload(content: bytes, original_filename: str) -> dict[str, Any]:
         "parse_error": parse_error,
     }
 
+    # 新增条目可能淘汰旧条目（active 被清空）、也可能成为新的 active，缓存整体失效
+    _invalidate_active_cache()
+
     if parsed_ok and summary is not None:
         update_config(
             {"resume_text": summary, "resume_active_history_id": history_id}
@@ -265,13 +297,11 @@ def add_upload(content: bytes, original_filename: str) -> dict[str, Any]:
 
 
 def _read_entry_bytes(entry_id: int) -> tuple[bytes, str, str]:
-    with _db_lock:
-        conn = _conn()
+    with _db_lock, _db_conn() as conn:
         row = conn.execute(
             "SELECT stored_basename, original_filename FROM resume_entries WHERE id = ?",
             (entry_id,),
         ).fetchone()
-        conn.close()
     if not row:
         raise FileNotFoundError("记录不存在")
     basename = row["stored_basename"]
@@ -283,26 +313,76 @@ def _read_entry_bytes(entry_id: int) -> tuple[bytes, str, str]:
         return f.read(), orig, basename
 
 
+def ensure_active_resume_loaded() -> Optional[str]:
+    """启动/答题前的懒加载：resume_text 不落盘，应用重启后会丢；这里按
+    resume_active_history_id 从 resume_summary 缓存补回来。
+
+    返回生效的 resume_text（未配置或已加载时返回 None/现值，不重复做 IO）。
+
+    该函数在 answer_worker 的答题热路径上每题调用一次，因此结果按 active id
+    做进程内缓存：命中时不再开 SQLite、也不再 update_config() 全量重写 config.json
+    （那次写盘持 _config_lock，会阻塞采集线程的 get_config）。
+    """
+    cfg = get_config()
+    if cfg.resume_text and str(cfg.resume_text).strip():
+        return str(cfg.resume_text)
+    entry_id = cfg.resume_active_history_id
+    if not entry_id:
+        return None
+    entry_id = int(entry_id)
+
+    with _cache_lock:
+        cached = _active_summary_cache.get(entry_id)
+    if cached is not None:
+        # 命中缓存：可能是正缓存（摘要），也可能是负缓存（已确认无摘要）
+        if not cached:
+            return None
+        # 正缓存命中时 resume_text 必然是空的（否则上面已提前返回），必须把摘要
+        # 写回配置：build_system_prompt 读的是 cfg.resume_text，只 return 不写配置
+        # 等于这一题静默无简历。写回一次后后续调用走 resume_text 提前返回，
+        # 不会重复写 config.json。
+        update_config({"resume_text": cached, "resume_active_history_id": entry_id})
+        return cached
+
+    try:
+        with _db_lock, _db_conn() as conn:
+            row = conn.execute(
+                "SELECT resume_summary FROM resume_entries WHERE id = ?", (entry_id,)
+            ).fetchone()
+    except Exception as exc:  # noqa: BLE001 - 懒加载失败不应打断答题
+        logger.warning(
+            "简历摘要懒加载失败 entry_id=%s: %s", entry_id, exc, exc_info=True
+        )
+        return None
+
+    summary = ((row[0] if row else "") or "").strip()
+    # 结果（含「没有摘要」这种负结果）缓存，避免坏配置在每题热路径上反复查库
+    with _cache_lock:
+        _active_summary_cache[entry_id] = summary
+    if not summary:
+        return None
+    update_config({"resume_text": summary, "resume_active_history_id": entry_id})
+    return summary
+
+
 def apply_entry(entry_id: int) -> dict[str, Any]:
     """从历史选用：若库中已有完整 resume_summary 则直接选用（秒开）；否则从文件解析后写入。"""
     now = time.time()
-    with _db_lock:
-        conn = _conn()
+    with _db_lock, _db_conn() as conn:
         row = conn.execute("SELECT * FROM resume_entries WHERE id = ?", (entry_id,)).fetchone()
-        conn.close()
     if not row:
         raise FileNotFoundError("记录不存在")
 
     cached = (_row_get(row, "resume_summary", "") or "").strip()
     if cached:
-        with _db_lock:
-            conn = _conn()
+        with _db_lock, _db_conn() as conn:
             conn.execute(
                 "UPDATE resume_entries SET last_used_at = ? WHERE id = ?",
                 (now, entry_id),
             )
             conn.commit()
-            conn.close()
+        # active 切换：清空缓存，保证下一次懒加载读的是新条目
+        _invalidate_active_cache()
         update_config({"resume_text": cached, "resume_active_history_id": entry_id})
         return {
             "ok": True,
@@ -320,8 +400,7 @@ def apply_entry(entry_id: int) -> dict[str, Any]:
         raise ValueError(str(e)) from e
 
     preview_text = (summary or "")[:500]
-    with _db_lock:
-        conn = _conn()
+    with _db_lock, _db_conn() as conn:
         conn.execute(
             """
             UPDATE resume_entries
@@ -332,8 +411,9 @@ def apply_entry(entry_id: int) -> dict[str, Any]:
             (now, preview_text, summary, entry_id),
         )
         conn.commit()
-        conn.close()
 
+    # 摘要与 active 都变了，缓存失效
+    _invalidate_active_cache()
     update_config({"resume_text": summary, "resume_active_history_id": entry_id})
 
     return {
@@ -346,22 +426,20 @@ def apply_entry(entry_id: int) -> dict[str, Any]:
 
 
 def delete_entry(entry_id: int) -> None:
-    with _db_lock:
-        conn = _conn()
+    # 删除（无论是否为当前 active）：该条对应的摘要缓存一律作废
+    _invalidate_active_cache(int(entry_id))
+    with _db_lock, _db_conn() as conn:
         _clear_config_if_active(entry_id)
         _delete_row_and_file(conn, entry_id)
         conn.commit()
-        conn.close()
 
 
 def get_entry_detail(entry_id: int) -> dict[str, Any]:
     """返回单条历史摘要用于预览/编辑。不在此接口同步全量重解析 PDF（大文件会拖垮请求）。"""
     cfg = get_config()
     active_id = cfg.resume_active_history_id
-    with _db_lock:
-        conn = _conn()
+    with _db_lock, _db_conn() as conn:
         row = conn.execute("SELECT * FROM resume_entries WHERE id = ?", (entry_id,)).fetchone()
-        conn.close()
     if not row:
         raise FileNotFoundError("记录不存在")
     rs = (_row_get(row, "resume_summary", "") or "").strip()
@@ -379,11 +457,9 @@ def update_entry_summary(entry_id: int, summary: str) -> dict[str, Any]:
     if len(summary) > 400_000:
         raise ValueError("简历摘要过长（上限约 40 万字符）")
     preview_text = summary[:500]
-    with _db_lock:
-        conn = _conn()
+    with _db_lock, _db_conn() as conn:
         row = conn.execute("SELECT id FROM resume_entries WHERE id = ?", (entry_id,)).fetchone()
         if not row:
-            conn.close()
             raise FileNotFoundError("记录不存在")
         conn.execute(
             """
@@ -394,7 +470,8 @@ def update_entry_summary(entry_id: int, summary: str) -> dict[str, Any]:
             (summary, preview_text, entry_id),
         )
         conn.commit()
-        conn.close()
+    # 摘要被编辑：该条缓存（含负缓存）作废
+    _invalidate_active_cache(int(entry_id))
     cfg = get_config()
     if cfg.resume_active_history_id == entry_id:
         update_config({"resume_text": summary})
@@ -417,5 +494,8 @@ def restore_active_resume() -> bool:
     try:
         apply_entry(active_id)
         return True
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - 启动恢复失败不应阻止服务起来
+        logger.warning(
+            "启动恢复简历失败 entry_id=%s: %s", active_id, exc, exc_info=True
+        )
         return False

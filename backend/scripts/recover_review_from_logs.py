@@ -30,7 +30,9 @@ from services.storage import review  # noqa: E402
 from services.storage.review import DB_PATH  # noqa: E402
 
 TS_FORMAT = "%Y-%m-%d %H:%M:%S"
-TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+# 解析用（输出格式化仍走 TS_FORMAT）：新日志带毫秒 `.510`，旧日志只有秒，二者都接受
+TS_PARSE_FORMATS = ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S")
+TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{3})?)")
 QA_ID_RE = re.compile(r"\bid=([^\s]+)")
 SEGMENT_RE = re.compile(r"\bsegment=([^\s]+)")
 CANDIDATE_QA_RE = re.compile(r"\bqa_id=([^\s]+)")
@@ -70,15 +72,26 @@ class LogSession:
     last_event_at: Optional[float] = None
 
 
+def _parse_ts_value(value: str) -> float:
+    """兼容秒级 / 毫秒级时间串（strptime 遇到多余的 .510 会直接 ValueError）。"""
+    last_err: Exception | None = None
+    for fmt in TS_PARSE_FORMATS:
+        try:
+            return datetime.strptime(value, fmt).timestamp()
+        except ValueError as exc:
+            last_err = exc
+    raise ValueError(f"无法解析时间戳: {value!r}") from last_err
+
+
 def _parse_ts(line: str) -> Optional[float]:
     match = TS_RE.search(line)
     if not match:
         return None
-    return datetime.strptime(match.group(1), TS_FORMAT).timestamp()
+    return _parse_ts_value(match.group(1))
 
 
 def _parse_datetime(value: str) -> float:
-    return datetime.strptime(value, TS_FORMAT).timestamp()
+    return _parse_ts_value(value)
 
 
 def _extract_repr(line: str, key: str) -> str:

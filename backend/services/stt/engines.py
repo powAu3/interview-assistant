@@ -5,6 +5,7 @@ import gzip
 import json
 import logging
 import re
+import select
 import struct
 import time
 import uuid
@@ -16,7 +17,15 @@ from typing import Optional, Any
 import requests
 
 from core.logger import get_logger
-from .text_utils import TECH_VOCAB, _postprocess, _build_initial_prompt, build_tech_hotwords, custom_hotwords_from_config
+from .text_utils import (
+    TECH_VOCAB,
+    _postprocess,
+    _build_initial_prompt,
+    build_tech_hotwords,
+    custom_hotwords_from_config,
+    extract_jd_hotwords,
+    jd_hotwords_live,
+)
 
 _log = get_logger("stt.engines")
 
@@ -24,6 +33,22 @@ try:
     import websocket
 except ImportError:
     websocket = None
+
+# 流式会话 recv 的「无数据」判定：只有这两类超时才算正常排空结束，
+# 其余异常（连接断死等）必须穿透，触发上层关会话+冷却，否则服务端
+# 挂掉时每段都对着死连接白喂到 finish 超时
+_DOUBAO_NO_DATA_EXC: tuple = (TimeoutError,)
+if websocket is not None and hasattr(websocket, "WebSocketTimeoutException"):
+    _DOUBAO_NO_DATA_EXC = (TimeoutError, websocket.WebSocketTimeoutException)
+# 服务端 clean close：recv 先返回 ""、下一轮才抛该异常。一律穿透走
+# 冷却+离线——带文本的 close 必然源于中途部分结果（is_last 收尾不会走到
+# recv 抛断连），收养等于放行缺尾文本
+_DOUBAO_CLOSED_EXC: tuple = ()
+if websocket is not None and hasattr(websocket, "WebSocketConnectionClosedException"):
+    _DOUBAO_CLOSED_EXC = (websocket.WebSocketConnectionClosedException,)
+# 会话级超时：建连/收尾用；drain 期间临时切 _DOUBAO_DRAIN_TIMEOUT（见彼处注释）
+_DOUBAO_STREAM_TIMEOUT = 8
+_DOUBAO_DRAIN_TIMEOUT = 0.02
 
 
 # ---------------------------------------------------------------------------
@@ -103,6 +128,12 @@ FLAG_LAST = 0x02
 COMPRESSION_GZIP = 0x01
 CHUNK_MS = 200
 CHUNK_SAMPLES = 16000 * CHUNK_MS // 1000
+# 45000081「Timed out waiting for the next audio packet，session has ended」：
+# 服务端等不到下一个音频包而自行收尾。段间静音期按计费门控不喂包
+# （pipeline._interviewer_stream_feed），这个码是**正常收尾**，不是故障。
+# 旧实现把它当 RuntimeError 抛出，上层记 STREAM_FAIL 并冷却 120s，等于把
+# 「按设计收尾」惩罚成「引擎不可用」——一场 57 分钟的面试里触发 6 次。
+DOUBAO_ERR_IDLE_TIMEOUT = 45000081
 
 
 def _doubao_language(language: str) -> str:
@@ -119,6 +150,7 @@ def _build_ws_frame_full_request(
     app_key: str,
     boosting_table_id: str,
     language: str = "zh-CN",
+    context_hotwords: Optional[list[str]] = None,
 ) -> bytes:
     req: dict[str, Any] = {
         "user": {"uid": app_key},
@@ -135,8 +167,19 @@ def _build_ws_frame_full_request(
             "enable_punc": True,
         },
     }
+    corpus: dict[str, Any] = {}
     if boosting_table_id and boosting_table_id.strip():
-        req["request"]["corpus"] = {"boosting_table_id": boosting_table_id.strip()}
+        corpus["boosting_table_id"] = boosting_table_id.strip()
+    # 本场 JD 的英文词走热词直传：词表 ID 是云端固定表（跨岗位通用），JD 里的
+    # SPEC/PCIE/NVME/CI-CD 这些只在某场出现，直传才能跟上。直传与词表可共存，
+    # 直传优先级更高（火山文档），所以两者都传不会互相顶掉。
+    if context_hotwords:
+        corpus["context"] = json.dumps(
+            {"hotwords": [{"word": w} for w in context_hotwords]},
+            ensure_ascii=False,
+        )
+    if corpus:
+        req["request"]["corpus"] = corpus
     payload_raw = json.dumps(req, ensure_ascii=False).encode("utf-8")
     payload = gzip.compress(payload_raw)
     # header(4) + sequence(4, 全量请求固定 1) + payload_size(4) + payload
@@ -191,7 +234,10 @@ def _parse_ws_response(data: bytes) -> tuple[int, Optional[dict], bool]:
 
 
 class DoubaoSTT:
-    """豆包流式语音识别模型，WebSocket 双流式。
+    """豆包（火山引擎）大模型语音识别，nostream 接口 WebSocket 单向流式输入。
+
+    协议：full client request → 顺序音频帧 → 负序号结束包收全量结果；
+    流式输入、非流式输出，不支持说话中增量文本。
 
     支持两种鉴权方式（自动选择）：
     - 新版控制台：X-Api-Key（api_key 非空时优先使用）
@@ -265,6 +311,7 @@ class DoubaoSTT:
             app_key,
             self.boosting_table_id,
             language=_doubao_language(language),
+            context_hotwords=jd_hotwords_live(),
         )
         n_samples = len(pcm)
         chunks = []
@@ -324,13 +371,375 @@ class DoubaoSTT:
                     if is_last:
                         # 服务端结束包（flags 0b0010/0b0011）：立即返回，不再空等到超时
                         break
-                return _postprocess(final_text) if final_text else ""
+                # 豆包 enable_punc 已恢复句读，跳过慢语速标点归一化以免误删
+                return (
+                    _postprocess(final_text, strip_slow_speech_punct=False)
+                    if final_text
+                    else ""
+                )
             finally:
                 ws.close()
         except Exception as e:
             _log.warning("Doubao ASR error: %s", e, exc_info=True)
             if "websocket" in str(type(e).__name__).lower():
                 raise RuntimeError(f"豆包 ASR 连接异常: {e}") from e
+            raise
+
+
+class _DoubaoStreamSession:
+    """豆包 nostream 接口的流式输入会话：边采边喂 200ms 包，段尾负包收全量结果。
+
+    与整段 blast（DoubaoSTT.transcribe）同协议同模型，区别只在发送时机：
+    音频在说话过程中实时送达，服务端解码与说话并行，说完只剩负包后的收尾
+    （文档：5s 音频 300~400ms 返回；>15s 段发送途中即返回结果）。
+    说话中的应答在 feed 里非阻塞排空防 TCP 背压，不对外出增量文本。
+    """
+
+    def __init__(self, engine: "DoubaoSTT", language: str = ""):
+        if websocket is None:
+            raise RuntimeError("websocket-client 未安装")
+        if not (engine.api_key or engine.access_token or engine.app_id):
+            raise RuntimeError("豆包 ASR 未配置鉴权")
+        # 8s 建连超时：会话在采集线程上打开，失败要快速落冷却，不能拖住音频循环；
+        # 实测 TLS+WS 握手到 openspeech 首次可能 >3s（离线 blast 路径同网络用 10s）
+        self._ws = websocket.create_connection(
+            DOUBAO_ASR_WS_URL,
+            header=[f"{k}: {v}" for k, v in engine._build_headers().items()],
+            timeout=_DOUBAO_STREAM_TIMEOUT,
+        )
+        try:
+            self._ws.send_binary(
+                _build_ws_frame_full_request(
+                    engine.app_id or engine.access_token or engine.api_key,
+                    engine.boosting_table_id,
+                    language=_doubao_language(language),
+                    context_hotwords=jd_hotwords_live(),
+                )
+            )
+        except Exception:
+            # 构造半途失败：连接不进 cache，没人替它 close，显式关掉防泄漏
+            try:
+                self._ws.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        self._sequence = 1  # 全量请求占序号 1，音频包从 2 递增（与 transcribe 一致）
+        self._last_text = ""
+        self._finished = False
+        self._server_finished = False
+        self._dropped_samples = 0
+        # 服务端在我们还没发结束包时就返回 is_last 并收尾（实测 10s 以上长段
+        # 会这样）：之后的音频只能丢，手里文本缺尾。这属于服务端的段长上限，
+        # 不是链路故障——定稿仍然返回空（缺尾文本不能当完整结果），但要把它
+        # 和真空白区分开，否则一次长段会触发 3/6/12/24s 的空结果冷却，
+        # 把后面几段本来能走流式的短段连坐成离线（2026-11-20 那场覆盖率 16%）。
+        # 服务端发过 is_last=False 的中途部分结果：会话若以超时/断连告终，
+        # 手里的文本只是缺尾片段，必须弃用走离线整段（部分文本当完整结果
+        # 会把问题尾句静默吞掉）。正常 is_last 收尾不受影响（全量覆盖）
+        self._saw_midstream_result = False
+        # 收到过带文本的 is_last 最终帧：full server response 每次都是全量覆盖
+        # （离线 blast 路径同款：final_text 直接覆盖前值），所以这一帧到手后
+        # 中途出现过 is_last=False 的部分结果也不影响完整性。
+        # 2026-11-20 那场 8 次 INTERVIEWER_STREAM_EMPTY_RESULT 全是 10s 以上
+        # 长段——它们必然先收到中途快照，定稿时却因为「见过中途结果」被判空，
+        # 整段退回离线 blast（2~7s），流式覆盖率因此只有 16%。
+        self._final_text_confirmed = False
+        # 服务端在音频还没送完时就收尾（段长上限）：不是链路故障，
+        # 上层不该据此进入空结果冷却
+        self._cut_by_server = False
+        # 定稿返回空串的原因，供上层区分「链路故障」与「段太长」：
+        # server_cut / midstream_partial / recv_timeout_partial / idle_timeout
+        self.last_empty_reason = ""
+
+    def feed(self, audio_f32: "np.ndarray") -> None:
+        """喂一段 float32 音频（内部切 ≤200ms 帧）；顺带排空说话中的服务端应答。"""
+        if self._server_finished:
+            # 服务端提前收尾（段长上限 / 等包超时）：音频已无处可送。
+            # 累计丢弃量交给 finish 裁决——部分文本不能想当然当完整结果用
+            self._dropped_samples += len(audio_f32)
+            return
+        if self._finished or self._ws is None:
+            return
+        self._send_audio(audio_f32, is_last=False)
+        self._drain_pending()
+
+    def _send_audio(self, audio_f32: "np.ndarray", *, is_last: bool) -> None:
+        pcm = _audio_to_pcm_int16(np.asarray(audio_f32, dtype=np.float32))
+        if len(pcm) == 0 and is_last:
+            # 结束包至少带 10ms 有效音频（对齐 transcribe 空段 pad 行为），
+            # 不发零长 payload 以免服务端按空音频拒绝
+            pcm = np.zeros(160, dtype=np.int16)
+        offset = 0
+        total = len(pcm)
+        while offset < total:
+            take = min(CHUNK_SAMPLES, total - offset)
+            self._sequence += 1
+            self._ws.send_binary(
+                _build_ws_frame_audio(
+                    pcm[offset : offset + take].tobytes(),
+                    self._sequence,
+                    is_last=is_last and offset + take >= total,
+                )
+            )
+            offset += take
+
+    def _drain_pending(self) -> None:
+        """说话中非阻塞排空服务端应答，防 TCP 背压。
+
+        不能用 settimeout(0)+recv：SSL socket 非阻塞模式会抛 SSLWantReadError
+        （_ssl.c:2580）。select 探测可读后再 recv；recv 临时切 20ms 短超时——
+        select 只保证有首字节、不保证整帧到齐，沿用建连 8s 超时的话 TCP 分段帧
+        最长卡采集线程 8s；20ms 内读不完就当本轮排空结束（下个 200ms 周期再排）。
+        """
+        if self._ws is None or self._server_finished:
+            return
+        sock = getattr(self._ws, "sock", None)
+        if sock is None:
+            return
+        try:
+            self._ws.settimeout(_DOUBAO_DRAIN_TIMEOUT)
+        except Exception as e:  # noqa: BLE001
+            _log.debug("doubao stream drain settimeout failed: %s", e)
+            return
+        try:
+            while True:
+                try:
+                    readable, _, _ = select.select([sock], [], [], 0)
+                except Exception as e:  # noqa: BLE001
+                    _log.debug("doubao stream drain select failed: %s", e)
+                    return
+                if not readable:
+                    return
+                try:
+                    raw = self._ws.recv()
+                except _DOUBAO_NO_DATA_EXC:
+                    return  # 无数据，排空结束；连接断死等真异常穿透
+                except _DOUBAO_CLOSED_EXC:
+                    # clean close（无 is_last 的断连）一律穿透：带文本的 close
+                    # 必然源于中途部分结果，收养等于放行缺尾文本
+                    raise
+                if self._absorb_response(raw):
+                    # 服务端已结束会话（段长上限 / 等包超时）。
+                    # 缓存文本暂存；是否够格当最终结果由 finish 按丢音量裁决
+                    self._server_finished = True
+                    if not self._finished and self.last_empty_reason != "idle_timeout":
+                        # 我们还没发结束包服务端就收尾：段被长度上限截断，
+                        # 后续音频只能丢。这不是链路故障，上层不该进空结果冷却
+                        # （空串原因由 finish 在真正判空时再标，这里只记事实）
+                        self._cut_by_server = True
+                    return
+        finally:
+            try:
+                self._ws.settimeout(_DOUBAO_STREAM_TIMEOUT)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _absorb_response(self, raw) -> bool:
+        """解析一帧服务端应答；返回是否为结束帧。文本更新进 _last_text。"""
+        if raw is None:
+            return False
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        msg_type, payload, is_last = _parse_ws_response(raw)
+        if msg_type == MSG_ERROR:
+            # 照搬 transcribe 的解包：错误码（如 45000081 等包超时）是排障关键
+            err_off = 8 if (len(raw) > 4 and raw[1] & FLAG_SEQUENCE) else 4
+            code = struct.unpack(">I", raw[err_off : err_off + 4])[0] if len(raw) >= err_off + 4 else 0
+            err_size = struct.unpack(">I", raw[err_off + 4 : err_off + 8])[0] if len(raw) >= err_off + 8 else 0
+            msg_start = err_off + 8
+            err_msg = raw[msg_start : msg_start + err_size].decode("utf-8", errors="replace") if err_size else ""
+            if code == DOUBAO_ERR_IDLE_TIMEOUT or "Timed out waiting for the next audio packet" in err_msg:
+                # 等包超时收尾：会话已不可用，按「服务端结束」处理。feed 后续音频
+                # 记入 _dropped_samples，finish 按丢音量裁决是否还能用部分文本；
+                # 不抛异常 → 不触发上层 120s 冷却，下一段自然重建会话
+                self._server_finished = True
+                self.last_empty_reason = "idle_timeout"
+                self._cut_by_server = False
+                return True
+            raise RuntimeError(f"豆包 ASR 流式会话错误: {code} {err_msg}")
+        if msg_type == MSG_FULL_SERVER_RESPONSE and payload:
+            text = ((payload.get("result") or {}).get("text") or "").strip()
+            if text:
+                self._last_text = text
+                if is_last:
+                    # 最终帧：全量结果到手，中途快照不再影响完整性判定
+                    self._final_text_confirmed = True
+                else:
+                    self._saw_midstream_result = True
+        return is_last
+
+    def finish(self) -> str:
+        """发负序号结束包并收最终全量文本；拿不到结果返回空串（调用方降级整段转写）。
+
+        超时取 3s/5s 而非离线路径的 5s/15s：finish 跑在采集线程上，
+        服务端失联时必须尽快返回，宁可让该段走离线兜底也不能停住 VAD。
+        """
+        if self._ws is None:
+            return self._last_text
+        if self._server_finished:
+            # 服务端提前收尾：手里只有截断点之前的文本
+            if self._saw_midstream_result and not self._final_text_confirmed:
+                # 服务端先给过 is_last=False 的中途快照，收尾时却没带全量文本
+                # （result 为空 / 帧解析失败 / 等包超时）。手里这份是缺尾片段：
+                # 半句问题当完整题目发布，比多等一次离线（2~7s）严重得多。
+                # 早先这条分支只看丢音量，丢音为 0 时会把「你今天」这种中途
+                # 快照当完整问题交出去（2026-11-20 收尾 review 复现）。
+                self.last_empty_reason = self.last_empty_reason or "midstream_partial"
+                return ""
+            if self._cut_by_server and self._dropped_samples > 0:
+                # 段长上限截断：截断点之后的音频从来没进过模型。哪怕只丢了
+                # 200ms，缺的也可能是「吗」「呢」「举个例子」这类决定答案方向
+                # 的尾巴——半句问题当完整题目发布比多等 5s 严重得多，一律
+                # 交还离线整段转写（丢音量为 0 说明截断点就在段尾，文本完整）
+                self.last_empty_reason = "server_cut"
+                return ""
+            if self._dropped_samples > 16000:
+                # 等包超时收尾：会话是静音期被服务端收掉的（计费门控停喂后
+                # 必然发生），丢掉的是静音而非语音，但超过 1s 无从判断，
+                # 保守交离线
+                self.last_empty_reason = "dropped_partial"
+                return ""
+            return self._last_text
+        if not self._finished:
+            self._finished = True
+            self._send_audio(np.zeros(160, dtype=np.float32), is_last=True)
+        first_packet = True
+        while True:
+            try:
+                self._ws.settimeout(3 if first_packet else 5)
+                raw = self._ws.recv()
+            except _DOUBAO_NO_DATA_EXC:
+                # 收包超时：只拿到过中途部分结果（服务端未发 is_last 就沉默）时，
+                # 部分文本缺尾且未经丢音裁决——返回空串交离线整段兜底；
+                # 从未有过中途结果的纯超时，缓存必为空，同样交上层降级
+                if self._saw_midstream_result and not self._final_text_confirmed:
+                    self.last_empty_reason = "recv_timeout_partial"
+                    return ""
+                return self._last_text
+            except _DOUBAO_CLOSED_EXC:
+                # 同 drain：clean close 一律穿透走冷却+离线
+                raise
+            first_packet = False
+            if self._absorb_response(raw):
+                self._server_finished = True
+                # 收尾阶段直接收到等包超时（服务端已先一步关会话）：手里只有中途
+                # 片段，缺尾且未经丢音裁决，与「收包超时只拿到部分结果」同等对待。
+                # 但带文本的 is_last 最终帧是全量结果（_final_text_confirmed），
+                # 此时中途快照不影响完整性——早先无条件判空会把每个 10s 以上的
+                # 长段都打回离线 blast。
+                if self._saw_midstream_result and not self._final_text_confirmed:
+                    self.last_empty_reason = "midstream_partial"
+                    return ""
+                break
+        if not self._last_text and not self.last_empty_reason:
+            self.last_empty_reason = "empty_final"
+        return self._last_text
+
+    def close(self) -> None:
+        """丢弃会话：直接断，不做优雅关闭。
+
+        websocket-client 的 `close()` 发完 close 帧后会 `settimeout(3)` 死等
+        对端回帧（实测对端不回时整 3.00s）。而这个方法是在**采集线程**上被
+        调的（`_interviewer_stream_reset` / 短噪声段丢弃 / 队列满丢段），
+        停 3s 等于 VAD 与音频入队停摆，48k 麦克风的队列余量只有 20s。
+        会话本来就要扔掉，没必要握手告别：timeout=0 跳过等待，发完帧就断。
+        """
+        ws, self._ws = self._ws, None
+        if ws is not None:
+            try:
+                ws.close(timeout=0)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def probe_finished(self) -> bool:
+        """非阻塞探测：服务端是否已经收尾/报错。
+
+        会话建好后长时间不发音频，服务端会先回一帧等包超时错误再关连接。
+        这种会话再喂音频只会进 _dropped_samples（finish 返回空 → 降级离线），
+        预热池必须在交出去之前把它挑出来扔掉。
+        """
+        if self._ws is None or self._server_finished:
+            return True
+        sock = getattr(self._ws, "sock", None)
+        if sock is None:
+            return True
+        try:
+            readable, _, _ = select.select([sock], [], [], 0)
+        except Exception:  # noqa: BLE001
+            return True
+        if not readable:
+            return False
+        try:
+            self._ws.settimeout(_DOUBAO_DRAIN_TIMEOUT)
+            raw = self._ws.recv()
+        except _DOUBAO_NO_DATA_EXC:
+            return False
+        except Exception:  # noqa: BLE001
+            return True
+        finally:
+            try:
+                self._ws.settimeout(_DOUBAO_STREAM_TIMEOUT)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            return bool(self._absorb_response(raw))
+        except Exception:  # noqa: BLE001
+            # 错误帧（非等包超时）：会话已不可用，同样丢弃
+            return True
+
+
+class DoubaoStreamEngine:
+    """把豆包流式输入会话包装成 FunASR 流式引擎的同款接口，
+    interviewer 流式通路（feed/finalize）无需按 provider 分叉。
+
+    cache 由调用方按段提供；段结束/重置时由 _interviewer_stream_reset 关闭会话。
+    session 及其 cache 只允许在音频采集线程上使用（feed/finalize/reset 同线程
+    串行，无锁）——不要从其它线程触碰。
+    """
+
+    def __init__(self, engine: DoubaoSTT):
+        self._engine = engine
+
+    def new_session(self, language: str = "") -> "_DoubaoStreamSession":
+        """建一条空会话（供预热池在后台线程提前完成 TLS+WS 握手）。"""
+        if not language:
+            from core.config import get_config
+
+            language = getattr(get_config(), "language", "") or ""
+        return _DoubaoStreamSession(self._engine, language=language)
+
+    def transcribe_stream_chunk(
+        self,
+        audio_f32: "np.ndarray",
+        cache: dict,
+        *,
+        is_final: bool = False,
+        position: str = "",
+        language: str = "",
+    ) -> str:
+        session = cache.get("doubao_session") if isinstance(cache, dict) else None
+        if session is None:
+            if not language:
+                from core.config import get_config
+
+                language = getattr(get_config(), "language", "") or ""
+            session = _DoubaoStreamSession(self._engine, language=language)
+            cache["doubao_session"] = session
+        try:
+            if is_final:
+                session.feed(audio_f32)
+                text = session.finish()
+                if not text:
+                    # 空串原因交给上层：server_cut（段长上限）不是链路故障，
+                    # 不该触发「空结果冷却」把后面几段连坐成离线
+                    cache["doubao_empty_reason"] = session.last_empty_reason or "empty"
+                return text
+            session.feed(audio_f32)
+            # nostream 不出说话中增量文本；>15s 段提前到达的结果缓存在会话，定稿时统一取
+            return ""
+        except Exception:
+            session.close()
+            cache.pop("doubao_session", None)
             raise
 
 
@@ -544,7 +953,10 @@ class FunASRSTT:
         self.load_model()
 
     def _hotword_string(self, position: str, language: str) -> str:
-        words = build_tech_hotwords(position, language, limit=400, custom=custom_hotwords_from_config())
+        words = build_tech_hotwords(
+            position, language, limit=400, custom=custom_hotwords_from_config(),
+            extra=jd_hotwords_live(),
+        )
         return " ".join(words)
 
     def transcribe(self, audio: np.ndarray, sample_rate: int = 16000,
@@ -583,7 +995,92 @@ class FunASRSTT:
                 text = str(item["text"])
                 break
         text = _FUNASR_TAG_RE.sub("", text).strip()
-        return _postprocess(text) if text else ""
+        # ct-punc 已恢复句读，跳过慢语速标点归一化以免误删（2026-11-03 全场零标点教训）
+        return _postprocess(text, strip_slow_speech_punct=False) if text else ""
+
+    def transcribe_stream_chunk(
+        self,
+        audio_f32: "np.ndarray",
+        cache: dict,
+        *,
+        is_final: bool = False,
+        position: str = "后端开发",
+        language: str = "Python",
+    ) -> str:
+        """流式增量解码（仅 paraformer-zh-streaming）：cache 由调用方按语音段持有，
+        每次喂 ~600ms 新音频，返回该片的增量文本；段末 is_final=True 收尾。"""
+        if self._model is None:
+            self.load_model()
+        generate_kwargs: dict[str, Any] = {
+            "input": audio_f32,
+            "cache": cache,
+            "is_final": is_final,
+            "chunk_size": [0, 10, 5],
+            "encoder_chunk_look_back": 4,
+            "decoder_chunk_look_back": 1,
+        }
+        if self.model_name.startswith("paraformer"):
+            hotwords = self._hotword_string(position, language)
+            if hotwords:
+                generate_kwargs["hotword"] = hotwords
+        # 流式模型不支持 hotword（funasr 源码核实）：直接不传，省一次必败调用
+        if self.model_name.endswith("streaming"):
+            generate_kwargs.pop("hotword", None)
+        try:
+            results = self._model.generate(**generate_kwargs)
+        except TypeError:
+            # 离线模型个别版本不接受 hotword 参数——静默去掉重试
+            generate_kwargs.pop("hotword", None)
+            results = self._model.generate(**generate_kwargs)
+        for item in results or []:
+            if isinstance(item, dict) and item.get("text"):
+                return str(item["text"])
+        return ""
+
+
+_PUNC_MODEL = None
+_PUNC_LOCK = threading.Lock()
+_PUNC_REPO = "iic/punc_ct-transformer_zh-cn-common-vocab272727-pytorch"
+
+
+def restore_punctuation(text: str) -> str:
+    """为流式 ASR 的无标点定稿文本补标点（ct-punc 独立单例，模型已随离线引擎下载）。
+
+    供面试官流式定稿使用：流式 paraformer 不挂 punc，定稿文本经此恢复句读，
+    保住问号检测/未完句持有依赖的标点信号。失败时原样返回（不抛错）。
+    """
+    text = (text or "").strip()
+    if not text:
+        return text
+    global _PUNC_MODEL
+    with _PUNC_LOCK:
+        if _PUNC_MODEL is None:
+            try:
+                from funasr import AutoModel
+
+                _PUNC_MODEL = AutoModel(
+                    model=_PUNC_REPO,
+                    disable_update=True,
+                    disable_pbar=True,
+                    disable_log=True,
+                    device="cpu",
+                )
+            except Exception as e:  # noqa: BLE001
+                _log.warning("punc model load failed: %s", e)
+                return text
+    try:
+        # funasr 的 generate 非线程安全：转写改为池内并发后，两段可能同时
+        # 补标点（punc 单次 <100ms，串行代价可忽略）
+        with _PUNC_LOCK:
+            if _PUNC_MODEL is None:
+                return text
+            results = _PUNC_MODEL.generate(input=text)
+        for item in results or []:
+            if isinstance(item, dict) and item.get("text"):
+                return str(item["text"]).strip()
+    except Exception as e:  # noqa: BLE001
+        _log.warning("punc restore failed: %s", e)
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -660,7 +1157,10 @@ class STTEngine:
         whisper_lang: Optional[str] = None if self.language in ("auto", "zh-en") else self.language
         initial_prompt = _build_initial_prompt(position, language)
         hotwords_str = " ".join(
-            build_tech_hotwords(position, language, limit=900, custom=custom_hotwords_from_config())
+            build_tech_hotwords(
+                position, language, limit=900, custom=custom_hotwords_from_config(),
+                extra=jd_hotwords_live(),
+            )
         )
 
         kwargs = dict(

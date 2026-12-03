@@ -422,13 +422,14 @@ def test_followup_prompt_uses_candidate_spoken_answer_as_auxiliary_context(monke
     )
 
     prompt = seen["user"]
+    assert "[上一轮问答] 面试官上一问：讲讲你做过的项目" in prompt
     assert "候选人麦克风转写（辅助参考，可能有识别误差）" in prompt
-    assert "以当前面试官追问和会议音频识别出的题意为主" in prompt
+    assert "只把上一轮当作主题锚点" in prompt
     assert "不要当作逐字稿" in prompt
     assert "风控规则引擎" in prompt
     assert "误杀率下降了三成" in prompt
-    assert "助手上一轮建议答案（参考候选人可能听到过的答题方向" in prompt
     assert "通用缓存项目" in prompt
+    assert "现在面试官说：那你刚才说的这个怎么验证？" in prompt
 
 
 def test_self_contained_concept_followup_disables_resume_context(monkeypatch: pytest.MonkeyPatch):
@@ -611,7 +612,9 @@ def test_generic_experience_verb_does_not_force_resume_context(monkeypatch: pyte
         deps=_deps(broadcasts=broadcasts),
     )
 
-    assert captured["include_resume"] is False
+    # 2026-11-04(6)：简历 always-on——是否使用由模型按两模式规则判断，
+    # 泛化动词不再是关闭简历的理由（实战漏判"你在这家公司做的挺久"）
+    assert captured["include_resume"] is True
 
 
 def test_generic_project_noun_does_not_force_resume_context(monkeypatch: pytest.MonkeyPatch):
@@ -639,7 +642,41 @@ def test_generic_project_noun_does_not_force_resume_context(monkeypatch: pytest.
         deps=_deps(broadcasts=broadcasts),
     )
 
-    assert captured["include_resume"] is False
+    # 同上：always-on，泛化名词不关简历
+    assert captured["include_resume"] is True
+
+
+def test_company_mention_keeps_resume_context_available(monkeypatch: pytest.MonkeyPatch):
+    """2026-11-04 实战回归：面试官问"你在这家公司做的挺久"，cue 表没有公司名 →
+    简历未注入 → 模型误称"没有这段经历"。now 简历 always-on，由模型判断相关性。
+
+    简历与问题都用中性占位，不照抄真实简历/公司名。
+    """
+    broadcasts: list[dict] = []
+    captured: dict[str, object] = {}
+    cfg = _cfg()
+    cfg.resume_text = "某跨境电商 Data Infra 实习：SQL AI 平台 Agent 链路与后端服务。"
+    monkeypatch.setattr(answer_worker, "get_config", lambda: cfg)
+
+    def fake_prompt(**kwargs):
+        captured["include_resume"] = kwargs.get("include_resume")
+        return "system"
+
+    def fake_stream(_model_cfg, _messages, **_kwargs):
+        yield ("text", "按简历事实回答。")
+
+    monkeypatch.setattr(answer_worker, "build_system_prompt", fake_prompt)
+    monkeypatch.setattr(answer_worker, "chat_stream_single_model", fake_stream)
+
+    answer_worker.process_question_parallel(
+        ("那你在这家跨境电商做的应该还是挺久的是吧", None, False, "conversation_mic", {"origin": "asr", "asr_turn_id": 1}),
+        seq=0,
+        model_idx=0,
+        sess_v=0,
+        deps=_deps(broadcasts=broadcasts),
+    )
+
+    assert captured["include_resume"] is True
 
 
 @pytest.mark.parametrize(
@@ -869,8 +906,8 @@ def test_english_short_followup_inherits_previous_resume_context(monkeypatch: py
     )
 
     assert captured["include_resume"] is True
-    assert "[追问上下文]" in str(captured["user"])
-    assert "Tell me about your project experience with RBAC." in str(captured["user"])
+    assert "[上一轮问答] 面试官上一问：Tell me about your project experience with RBAC." in str(captured["user"])
+    assert "现在面试官说：How did you validate it?" in str(captured["user"])
 
 
 def test_realtime_asr_source_uses_candidate_context_and_opens_next_window(monkeypatch: pytest.MonkeyPatch):
@@ -916,8 +953,9 @@ def test_realtime_asr_source_uses_candidate_context_and_opens_next_window(monkey
     )
 
     assert "候选人麦克风转写（辅助参考，可能有识别误差）" in seen["user"]
-    assert "以当前面试官追问和会议音频识别出的题意为主" in seen["user"]
+    assert "只把上一轮当作主题锚点" in seen["user"]
     assert "风控规则引擎" in seen["user"]
+    assert "[上一轮问答] 面试官上一问：讲讲你做过的项目" in seen["user"]
     answer_start = next(event for event in broadcasts if event["type"] == "answer_start")
     assert session.current_candidate_qa_id == answer_start["id"]
 
@@ -1032,8 +1070,9 @@ def test_followup_prompt_uses_anchor_only_when_question_is_self_contained(monkey
     prompt = seen["user"]
     assert "只把上一轮当作主题锚点" in prompt
     assert "助手上一轮建议答案" not in prompt
-    assert "候选人麦克风转写（辅助参考" not in prompt
-    assert "风控规则引擎" not in prompt
+    # 2026-11-04(6)：候选人转写无条件随上一轮块提供，是否采信交给模型
+    assert "候选人麦克风转写（辅助参考" in prompt
+    assert "风控规则引擎" in prompt
     assert seen["messages"] == [{"role": "user", "content": prompt}]
 
 
@@ -1123,12 +1162,12 @@ def test_non_followup_prompt_can_include_candidate_spoken_background(monkeypatch
     )
 
     prompt = seen["user"]
-    assert "[候选人回答辅助背景]" in prompt
-    assert "候选人上一轮麦克风转写（可能有识别误差）" in prompt
+    # 2026-11-04(6)：统一 [上一轮问答] 块——转写随块提供，相关性由模型判断
+    assert "[上一轮问答] 面试官上一问：讲讲你做过的项目" in prompt
+    assert "候选人麦克风转写（辅助参考，可能有识别误差）" in prompt
     assert "风控规则引擎" in prompt
-    assert "以当前面试官问题为主" in prompt
-    assert "不要把转写当成逐字事实" in prompt
-    assert "现在面试官问题：风控规则冲突怎么处理？" in prompt
+    assert "降权使用" in prompt
+    assert "现在面试官说：风控规则冲突怎么处理？" in prompt
 
 
 def test_non_followup_prompt_skips_unrelated_candidate_spoken_background(monkeypatch: pytest.MonkeyPatch):
@@ -1168,9 +1207,11 @@ def test_non_followup_prompt_skips_unrelated_candidate_spoken_background(monkeyp
     )
 
     prompt = seen["user"]
-    assert prompt == "MySQL 索引为什么用 B+ 树？"
-    assert "[候选人回答辅助背景]" not in prompt
-    assert "风控规则引擎" not in prompt
+    # 统一块不再做相关性预判（原"无关背景跳过"逻辑交由模型降权处理）
+    assert "[上一轮问答] 面试官上一问：讲讲你做过的项目" in prompt
+    assert "风控规则引擎" in prompt
+    assert "降权使用" in prompt
+    assert "现在面试官说：MySQL 索引为什么用 B+ 树？" in prompt
 
 
 def test_followup_prompt_uses_legacy_context_when_candidate_context_disabled(monkeypatch: pytest.MonkeyPatch):
@@ -1253,7 +1294,13 @@ def test_short_followup_keeps_tail_of_long_previous_answer(monkeypatch: pytest.M
     prompt = seen["user"]
     assert "你上次回答的要点：开头结论" in prompt
     assert "最终验证：用 trace_id 串联灰度命中、回滚开关和误杀率看板" in prompt
-    assert len(prompt) < len(long_answer) + 160
+    # 长答案只保留头尾摘要：整块 prompt 现在含固定的「上一轮回答的事实边界」规则
+    # （约 700 字符，防止把上一轮编的经历当事实继续展开），所以不能再用总长度衡量，
+    # 直接量摘要那一行。
+    summary_line = next(
+        line for line in prompt.splitlines() if line.startswith("你上次回答的要点：")
+    )
+    assert len(summary_line) <= 300
 
 
 def test_followup_prompt_uses_legacy_context_when_candidate_asr_disabled(monkeypatch: pytest.MonkeyPatch):
@@ -1394,13 +1441,51 @@ def test_process_question_parallel_flushes_batched_chunks_before_error(
     )
 
     chunks = [event["chunk"] for event in broadcasts if event["type"] == "answer_chunk"]
-    assert chunks[0] == "chunk-1chunk-2"
-    assert len(chunks) == 1
+    # 首包立即发（不等 batch_size），所以两个 chunk 各成一包；顺序与内容不变
+    assert chunks == ["chunk-1", "chunk-2"]
     error = next(event for event in broadcasts if event["type"] == "answer_error")
     assert error["stage"] == "generation"
     assert error["message"] == "生成答案失败，请稍后重试。"
     assert not any(event["type"] == "answer_done" for event in broadcasts)
     assert get_session().qa_pairs == []
+
+
+def test_process_question_parallel_broadcasts_first_chunk_before_batching(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """首包不等 batch_size：答案首字越早到，提词窗越早出现内容。
+
+    首字延迟直接决定"这东西快不快"的体感，攒满 5 个 chunk 才广播会多压一段
+    生成时间（实测中文每 chunk 1-2 字，5 包约 100-300ms），得不偿失。
+    """
+    broadcasts: list[dict] = []
+
+    class PassthroughSanitizer:
+        def push(self, chunk: str) -> str:
+            return chunk
+
+        def finish(self) -> str:
+            return ""
+
+    def fake_stream(*_args, **_kwargs):
+        for i in range(7):
+            yield ("text", f"c{i}")
+
+    monkeypatch.setattr(answer_worker, "create_answer_stream_sanitizer", lambda _mode: PassthroughSanitizer())
+    monkeypatch.setattr(answer_worker, "chat_stream_single_model", fake_stream)
+
+    answer_worker.process_question_parallel(
+        ("Redis 怎么持久化？", None, True, "manual_text", {"origin": "manual"}),
+        seq=0,
+        model_idx=0,
+        sess_v=0,
+        deps=_deps(broadcasts=broadcasts),
+    )
+
+    chunks = [event["chunk"] for event in broadcasts if event["type"] == "answer_chunk"]
+    assert chunks[0] == "c0"
+    assert chunks[1] == "c1c2c3c4c5"
+    assert chunks[2] == "c6"
 
 
 def test_process_question_parallel_exposes_typed_llm_error_without_persisting_it(
@@ -1920,10 +2005,97 @@ def test_exam_preflight_worker_events_do_not_pollute_session(monkeypatch: pytest
     )
 
     event_types = [event["type"] for event in broadcasts]
-    assert event_types == ["answer_start", "answer_chunk", "answer_done", "token_update"]
+    # 首包立即广播（不等 batch_size），所以单条流式内容会拆成首个 chunk + 收尾 chunk
+    assert event_types == [
+        "answer_start", "answer_chunk", "answer_chunk", "answer_done", "token_update",
+    ]
     assert all(event.get("exam_preflight_id") == "preflight-1" for event in broadcasts[:3])
-    assert [event["type"] for event in recorded] == ["answer_start", "answer_chunk", "answer_done"]
+    assert [event["type"] for event in recorded] == ["answer_start", "answer_chunk", "answer_chunk", "answer_done"]
     assert knowledge == []
     session = get_session()
     assert session.qa_pairs == []
     assert session.conversation_history == []
+
+
+def test_followup_prompt_carries_prev_answer_fact_boundary(monkeypatch: pytest.MonkeyPatch):
+    """上一轮答案不是事实依据，必须显式告诉模型。
+
+    2026-11-18 下午真实事故：上一轮答案里有一句简历上并不存在的「本科做过一点
+    单片机实验」，追问「能具体讲一个吗」把它当成既定事实展开成完整作业，再追问
+    又补实现细节。三轮滚出一个假项目。根因是 [上一轮问答] 块只给了「接着深挖」
+    的指令，没给事实边界。
+    """
+    broadcasts: list[dict] = []
+    seen: dict[str, str] = {}
+    session = get_session()
+    session.add_qa(
+        "王同学问一下，你你做过硬件的开发没有啊？",
+        "没有做过硬件开发。不过我本科的移动应用开发课上做过一点单片机实验。",
+        qa_id="qa-prev-hw",
+        source="asr",
+        model_name="模型一",
+    )
+
+    cfg = _cfg()
+    cfg.candidate_context_enabled = False
+    monkeypatch.setattr(answer_worker, "get_config", lambda: cfg)
+
+    def fake_stream(_model_cfg, messages, **_kwargs):
+        seen["user"] = messages[-1]["content"]
+        yield ("text", "这块我确实没有例子。")
+
+    monkeypatch.setattr(answer_worker, "chat_stream_single_model", fake_stream)
+
+    answer_worker.process_question_parallel(
+        ("能能能具体讲一个吗？", None, False, "asr", {"origin": "asr", "asr_turn_id": 2}),
+        seq=0,
+        model_idx=0,
+        sess_v=0,
+        deps=_deps(broadcasts=broadcasts),
+    )
+
+    prompt = seen["user"]
+    assert "[上一轮问答]" in prompt
+    assert "上一轮回答的事实边界" in prompt
+    # 经历类细节不得基于上一轮追加
+    assert "不得在此基础上追加新细节" in prompt
+    # 上一轮说过没做过，本轮不能反转成做过
+    assert "绝对不能反转为" in prompt
+    # 不能出现自我辩解式措辞
+    assert "不能硬编" in prompt
+
+
+def test_process_question_parallel_suppresses_ack_only_answer(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """「在听呢，请继续」级回答：不落库、不推送，只广播 answer_suppressed。"""
+    broadcasts: list[dict] = []
+    knowledge: list[tuple[str, str, str, str]] = []
+    skipped: list[int] = []
+
+    def fake_stream(*_args, **_kwargs):
+        yield ("text", "在听呢，请继续。")
+
+    def fail_flush_commit(_seq, _apply_fn):
+        raise AssertionError("suppressed answer must not enter commit queue")
+
+    monkeypatch.setattr(answer_worker, "chat_stream_single_model", fake_stream)
+
+    answer_worker.process_question_parallel(
+        ("嗯没有没有OK。", None, False, "asr", {"origin": "asr", "asr_turn_id": 1}),
+        seq=7,
+        model_idx=0,
+        sess_v=0,
+        deps=_deps(
+            broadcasts=broadcasts,
+            skipped=skipped,
+            knowledge=knowledge,
+            flush_commit=fail_flush_commit,
+        ),
+    )
+
+    assert [event["type"] for event in broadcasts] == ["answer_start", "answer_chunk", "answer_suppressed"]
+    assert broadcasts[-1]["id"] == broadcasts[0]["id"]
+    assert skipped == [7]
+    assert knowledge == []
+    assert get_session().qa_pairs == []

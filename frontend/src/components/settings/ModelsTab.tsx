@@ -321,7 +321,10 @@ export default function ModelsTab() {
   }, [loadModels])
 
   useEffect(() => {
-    if (!config?.models?.length) return
+    // 别用 `config?.models?.length` 当「配置已加载」的判据：一个模型都没配时
+    // 表单会永远停在内置默认值（0.5 / 4096），点「保存生成参数」就把后端的
+    // 真实值悄悄覆盖掉了。只判 config 是否存在。
+    if (!config) return
     const nextLlmForm = normalizeLlmForm({
       temperature: config.temperature,
       max_tokens: config.max_tokens,
@@ -711,6 +714,13 @@ export default function ModelsTab() {
 
   const handleSaveLlm = async () => {
     if (llmSavingRef.current) return
+    // 配置还没加载进来时不许保存：此时表单是内置默认值（0.5/4096），写下去就是
+    // 拿默认值覆盖真实配置。注意不能改成「没改过就不写」——把后端非法值
+    // （比如 temperature=9）归一化成 2 也需要这条保存路径。
+    if (!config) {
+      useInterviewStore.getState().setToastMessage('配置还没加载完，稍后再保存')
+      return
+    }
     llmSavingRef.current = true
     setLlmSaving(true)
     setLlmSaveState('saving')

@@ -94,6 +94,18 @@ async function request<T = any>(url: string, opts?: RequestInit): Promise<T> {
   return body as T
 }
 
+/** 历史 JD：面试结束后正文会被清空，但用过的 JD 会留档，供回看 / 一键填回 */
+export interface JdHistoryItem {
+  id: number
+  title: string
+  content: string
+  chars: number
+  truncated: boolean
+  created_at: number
+  last_used_at: number
+  use_count: number
+}
+
 export interface ResumeHistoryItem {
   id: number
   original_filename: string
@@ -222,6 +234,15 @@ export const api = {
       }),
     }),
   stop: () => request('/api/stop', { method: 'POST' }),
+  setJobDescription: (text: string) =>
+    request<{ ok: boolean; length: number; truncated: boolean }>('/api/jd', {
+      method: 'POST',
+      body: JSON.stringify({ text }),
+    }),
+  jdHistory: (limit = 10) =>
+    request<{ items: JdHistoryItem[] }>(`/api/jd/history?limit=${limit}`),
+  jdHistoryDelete: (id: number) =>
+    request<{ ok: boolean }>(`/api/jd/history/${id}`, { method: 'DELETE' }),
   pause: () => request('/api/pause', { method: 'POST' }),
   resume: (device_id?: number, candidate_mic_device_id?: number | null) => request('/api/unpause', {
     method: 'POST',

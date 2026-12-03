@@ -26,35 +26,81 @@ export default function OfferEditModal({ open, application, offer, onClose, onSa
   const [saveError, setSaveError] = useState<string | null>(null)
   const savingRef = useRef(false)
 
+  const applicationId = application?.id ?? null
+  const offerId = offer?.id ?? null
+  const loadedSnapshotRef = useRef('')
+
+  // 依赖只认「哪条记录」：父级每次 load() 都会重建 application/offer 对象，
+  // 用对象身份当依赖会让正在填的 Offer 表单被服务端值重置（输一半跳回去）
   useEffect(() => {
     if (!open || !application) return
     setSaveError(null)
-    if (offer) {
-      setBaseSalary(offer.base_salary)
-      setTotalPkg(offer.total_pkg_note)
-      setBonus(offer.bonus)
-      setEquity(offer.equity)
-      setBenefitsText((offer.benefits || []).join('\n'))
-      setWfh(offer.wfh)
-      setLocation(offer.location)
-      setPros(offer.pros)
-      setCons(offer.cons)
-      setDeadline(offer.deadline != null ? dayjs.unix(Math.floor(offer.deadline)).format('YYYY-MM-DD') : '')
-    } else {
-      setBaseSalary('')
-      setTotalPkg('')
-      setBonus('')
-      setEquity('')
-      setBenefitsText('')
-      setWfh('')
-      setLocation(application.city || '')
-      setPros('')
-      setCons('')
-      setDeadline('')
-    }
-  }, [open, application, offer])
+    const next = offer
+      ? {
+          baseSalary: offer.base_salary,
+          totalPkg: offer.total_pkg_note,
+          bonus: offer.bonus,
+          equity: offer.equity,
+          benefitsText: (offer.benefits || []).join('\n'),
+          wfh: offer.wfh,
+          location: offer.location,
+          pros: offer.pros,
+          cons: offer.cons,
+          deadline:
+            offer.deadline != null
+              ? dayjs.unix(Math.floor(offer.deadline)).format('YYYY-MM-DD')
+              : '',
+        }
+      : {
+          baseSalary: '',
+          totalPkg: '',
+          bonus: '',
+          equity: '',
+          benefitsText: '',
+          wfh: '',
+          location: application.city || '',
+          pros: '',
+          cons: '',
+          deadline: '',
+        }
+    setBaseSalary(next.baseSalary)
+    setTotalPkg(next.totalPkg)
+    setBonus(next.bonus)
+    setEquity(next.equity)
+    setBenefitsText(next.benefitsText)
+    setWfh(next.wfh)
+    setLocation(next.location)
+    setPros(next.pros)
+    setCons(next.cons)
+    setDeadline(next.deadline)
+    loadedSnapshotRef.current = JSON.stringify(next)
+  }, [open, applicationId, offerId])
 
   if (!open || !application) return null
+
+  const currentSnapshot = JSON.stringify({
+    baseSalary,
+    totalPkg,
+    bonus,
+    equity,
+    benefitsText,
+    wfh,
+    location,
+    pros,
+    cons,
+    deadline,
+  })
+  // ✕ 与「取消」语义不同：取消就是明确丢弃，✕ 更像"先关掉"，有改动时确认一次
+  const requestClose = () => {
+    if (saving) return
+    if (
+      currentSnapshot !== loadedSnapshotRef.current &&
+      !window.confirm('Offer 还没保存，关闭后会丢失修改。继续？')
+    ) {
+      return
+    }
+    onClose()
+  }
 
   const submit = async () => {
     if (savingRef.current) return
@@ -100,7 +146,7 @@ export default function OfferEditModal({ open, application, offer, onClose, onSa
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={requestClose}
             disabled={saving}
             className="p-2 rounded-lg hover:bg-bg-tertiary text-text-muted"
             aria-label="关闭"

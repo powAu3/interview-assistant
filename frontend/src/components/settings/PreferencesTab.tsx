@@ -24,6 +24,7 @@ import {
 import { Section, Field, SaveStateBadge, matchSettingsSearch, useAutoSaveSetting, useSettingsSearch } from './shared'
 import QuickPromptsEditor from './QuickPromptsEditor'
 import GlobalShortcutsEditor from './GlobalShortcutsEditor'
+import MouseTriggerSetting from './MouseTriggerSetting'
 
 function Collapsible({ title, searchTitle, icon, defaultOpen = false, alwaysOpen = false, keywords, children }: {
   title: React.ReactNode
@@ -77,6 +78,68 @@ function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (v: 
   )
 }
 
+/**
+ * 数值设置输入框：输入过程中只在「合法且完整」时提交，失焦时归一化。
+ *
+ * 旧写法是 `Number(v) || 兜底` 立刻提交：用户退格删空的一瞬间，兜底值
+ * （40/10/4/150/80）就被写进后端并回显，想输 300 结果变成 40。这里把
+ * 显示值和提交值分开——空串/半截输入（"-"、"1e"）只改显示，不写后端。
+ */
+function NumberInput({
+  value,
+  min,
+  max,
+  step,
+  onCommit,
+  className,
+}: {
+  value: number
+  min: number
+  max: number
+  step?: number
+  onCommit: (value: number, immediate: boolean) => void
+  className?: string
+}) {
+  const [text, setText] = useState(String(value))
+  const [focused, setFocused] = useState(false)
+
+  useEffect(() => {
+    // 聚焦中不跟随外部值：否则输到一半被配置刷新覆盖，像"输入被吞"
+    if (!focused) setText(String(value))
+  }, [value, focused])
+
+  const clamp = (n: number) => Math.max(min, Math.min(max, n))
+
+  return (
+    <input
+      type="number"
+      min={min}
+      max={max}
+      step={step}
+      value={text}
+      onFocus={() => setFocused(true)}
+      onChange={(e) => {
+        const raw = e.target.value
+        setText(raw)
+        if (raw.trim() === '') return
+        const n = Number(raw)
+        if (!Number.isFinite(n) || n < min || n > max) return
+        onCommit(n, false)
+      }}
+      onBlur={() => {
+        setFocused(false)
+        const n = Number(text)
+        // 清空/非法输入回退到上一个有效值（不是写死的兜底常量）
+        const next = text.trim() !== '' && Number.isFinite(n) ? clamp(n) : value
+        setText(String(next))
+        // 值没变就不写：旧写法每次失焦都发一次配置写 + 整份配置刷新
+        if (next !== value) onCommit(next, true)
+      }}
+      className={className}
+    />
+  )
+}
+
 export default function PreferencesTab({ variant = 'main' }: { variant?: 'main' | 'mode' | 'kb' | 'appearance' } = {}) {
   const config = useInterviewStore((s) => s.config)
   const options = useInterviewStore((s) => s.options)
@@ -121,6 +184,9 @@ export default function PreferencesTab({ variant = 'main' }: { variant?: 'main' 
   const autoSave = useAutoSaveSetting<Record<string, unknown>>(updateConfigAndRefresh)
 
   useEffect(() => {
+    // 自己正在保存时不回灌：refreshConfig 还没回来，这里用旧 config 覆盖
+    // 刚输入的值，用户会看到「输了又跳回去」
+    if (autoSave.state === 'saving') return
     if (config?.answer_autoscroll_bottom_px != null) {
       setScrollBottomPx(config.answer_autoscroll_bottom_px)
     }
@@ -140,6 +206,7 @@ export default function PreferencesTab({ variant = 'main' }: { variant?: 'main' 
       setKbAsrDeadlineMs(config.kb_asr_deadline_ms)
     }
   }, [
+    autoSave.state,
     config?.answer_autoscroll_bottom_px,
     config?.screen_capture_max_long_edge,
     config?.multi_screen_capture_idle_sec,
@@ -466,22 +533,15 @@ export default function PreferencesTab({ variant = 'main' }: { variant?: 'main' 
             label={`截图最长边: ${screenMaxLongEdge}px`}
             hint="送入识图模型前缩放截图，降低带宽和 token；0 表示不缩放"
           >
-            <input
-              type="number"
+            <NumberInput
+              value={screenMaxLongEdge}
               min={0}
               max={4000}
               step={100}
-              value={screenMaxLongEdge}
-              onChange={(e) => {
-                const raw = Number(e.target.value)
-                const v = Number.isFinite(raw) ? Math.max(0, Math.min(4000, raw)) : 1600
+              onCommit={(v, immediate) => {
                 setScreenMaxLongEdge(v)
-                autoSave.saveDebounced({ screen_capture_max_long_edge: v })
-              }}
-              onBlur={() => {
-                const v = Math.max(0, Math.min(4000, screenMaxLongEdge || 0))
-                setScreenMaxLongEdge(v)
-                void autoSave.flush({ screen_capture_max_long_edge: v })
+                if (immediate) void autoSave.flush({ screen_capture_max_long_edge: v })
+                else autoSave.saveDebounced({ screen_capture_max_long_edge: v })
               }}
               className="input-field w-full max-w-[120px]"
             />
@@ -493,21 +553,15 @@ export default function PreferencesTab({ variant = 'main' }: { variant?: 'main' 
             label={`多图截图等待: ${multiScreenIdleSec} 秒`}
             hint="多图截图判题快捷键最后一次按下后，等待这段时间无新截图就提交整批图片 (1-60)"
           >
-            <input
-              type="number"
+            <NumberInput
+              value={multiScreenIdleSec}
               min={1}
               max={60}
               step={1}
-              value={multiScreenIdleSec}
-              onChange={(e) => {
-                const v = Math.max(1, Math.min(60, Number(e.target.value) || 10))
+              onCommit={(v, immediate) => {
                 setMultiScreenIdleSec(v)
-                autoSave.saveDebounced({ multi_screen_capture_idle_sec: v })
-              }}
-              onBlur={() => {
-                const v = Math.max(1, Math.min(60, multiScreenIdleSec || 10))
-                setMultiScreenIdleSec(v)
-                void autoSave.flush({ multi_screen_capture_idle_sec: v })
+                if (immediate) void autoSave.flush({ multi_screen_capture_idle_sec: v })
+                else autoSave.saveDebounced({ multi_screen_capture_idle_sec: v })
               }}
               className="input-field w-full max-w-[120px]"
             />
@@ -592,20 +646,14 @@ export default function PreferencesTab({ variant = 'main' }: { variant?: 'main' 
           label={`命中数 top_k: ${kbTopK}`}
           hint="一次检索最多返回的笔记片段数 (1-20)"
         >
-          <input
-            type="number"
+          <NumberInput
+            value={kbTopK}
             min={1}
             max={20}
-            value={kbTopK}
-            onChange={(e) => {
-              const v = Math.max(1, Math.min(20, Number(e.target.value) || 4))
+            onCommit={(v, immediate) => {
               setKbTopK(v)
-              autoSave.saveDebounced({ kb_top_k: v })
-            }}
-            onBlur={() => {
-              const v = Math.max(1, Math.min(20, kbTopK || 4))
-              setKbTopK(v)
-              void autoSave.flush({ kb_top_k: v })
+              if (immediate) void autoSave.flush({ kb_top_k: v })
+              else autoSave.saveDebounced({ kb_top_k: v })
             }}
             className="w-full max-w-[120px] bg-bg-tertiary border border-bg-hover rounded-lg px-3 py-2 text-sm text-text-primary"
           />
@@ -614,21 +662,15 @@ export default function PreferencesTab({ variant = 'main' }: { variant?: 'main' 
           label={`手动模式 deadline: ${kbDeadlineMs} ms`}
           hint="手动输入 / 截图模式下检索的硬上限; 超时不阻塞首字, 直接返回空 (20-2000)"
         >
-          <input
-            type="number"
+          <NumberInput
+            value={kbDeadlineMs}
             min={20}
             max={2000}
             step={10}
-            value={kbDeadlineMs}
-            onChange={(e) => {
-              const v = Math.max(20, Math.min(2000, Number(e.target.value) || 150))
+            onCommit={(v, immediate) => {
               setKbDeadlineMs(v)
-              autoSave.saveDebounced({ kb_deadline_ms: v })
-            }}
-            onBlur={() => {
-              const v = Math.max(20, Math.min(2000, kbDeadlineMs || 150))
-              setKbDeadlineMs(v)
-              void autoSave.flush({ kb_deadline_ms: v })
+              if (immediate) void autoSave.flush({ kb_deadline_ms: v })
+              else autoSave.saveDebounced({ kb_deadline_ms: v })
             }}
             className="w-full max-w-[120px] bg-bg-tertiary border border-bg-hover rounded-lg px-3 py-2 text-sm text-text-primary"
           />
@@ -637,21 +679,15 @@ export default function PreferencesTab({ variant = 'main' }: { variant?: 'main' 
           label={`ASR 模式 deadline: ${kbAsrDeadlineMs} ms`}
           hint="实时语音模式下更紧的检索上限, 优先保证首字延迟 (20-1000)"
         >
-          <input
-            type="number"
+          <NumberInput
+            value={kbAsrDeadlineMs}
             min={20}
             max={1000}
             step={10}
-            value={kbAsrDeadlineMs}
-            onChange={(e) => {
-              const v = Math.max(20, Math.min(1000, Number(e.target.value) || 80))
+            onCommit={(v, immediate) => {
               setKbAsrDeadlineMs(v)
-              autoSave.saveDebounced({ kb_asr_deadline_ms: v })
-            }}
-            onBlur={() => {
-              const v = Math.max(20, Math.min(1000, kbAsrDeadlineMs || 80))
-              setKbAsrDeadlineMs(v)
-              void autoSave.flush({ kb_asr_deadline_ms: v })
+              if (immediate) void autoSave.flush({ kb_asr_deadline_ms: v })
+              else autoSave.saveDebounced({ kb_asr_deadline_ms: v })
             }}
             className="w-full max-w-[120px] bg-bg-tertiary border border-bg-hover rounded-lg px-3 py-2 text-sm text-text-primary"
           />
@@ -666,7 +702,13 @@ export default function PreferencesTab({ variant = 'main' }: { variant?: 'main' 
       {variant === 'appearance' && (<>
       <Collapsible alwaysOpen title="外观" icon={<Palette className="w-3.5 h-3.5" />} keywords="主题 配色 字体 theme color scheme font 高级">
         <div className="flex justify-end">
-          <SaveStateBadge mode="auto" state="idle" label="本机即时生效" />
+          {autoSave.state === 'error' ? (
+            // 跟滚阈值是服务端配置：局域网/手机端访问时后端拒写（403），
+            // 旧代码把 badge 写死成「本机即时生效」，用户以为改好了
+            <SaveStateBadge mode="auto" state="error" error={autoSave.error} />
+          ) : (
+            <SaveStateBadge mode="auto" state="idle" label="配色/字体本机即时生效" />
+          )}
         </div>
         <Field label="配色方案">
           <div className="grid grid-cols-1 gap-1.5">
@@ -692,26 +734,24 @@ export default function PreferencesTab({ variant = 'main' }: { variant?: 'main' 
           </div>
         </Field>
         <Field label="流式跟滚阈值（像素）" hint="距底部小于该值时自动滚到底（4～400）">
-          <input
-            type="number" min={4} max={400} value={scrollBottomPx}
-            onChange={(e) => {
-              const v = Math.max(4, Math.min(400, Number(e.target.value) || 40))
+          <NumberInput
+            value={scrollBottomPx}
+            min={4}
+            max={400}
+            onCommit={(v, immediate) => {
               setScrollBottomPx(v)
-              autoSave.saveDebounced({ answer_autoscroll_bottom_px: v })
-            }}
-            onBlur={() => {
-              const v = Math.max(4, Math.min(400, scrollBottomPx || 40))
-              setScrollBottomPx(v)
-              void autoSave.flush({ answer_autoscroll_bottom_px: v })
+              if (immediate) void autoSave.flush({ answer_autoscroll_bottom_px: v })
+              else autoSave.saveDebounced({ answer_autoscroll_bottom_px: v })
             }}
             className="w-full max-w-[120px] bg-bg-tertiary border border-bg-hover rounded-lg px-3 py-2 text-sm text-text-primary"
           />
         </Field>
       </Collapsible>
 
-      <Collapsible alwaysOpen title="快捷操作" icon={<Keyboard className="w-3.5 h-3.5" />} keywords="quick prompt 快捷词 模板 shortcut 快捷键">
+      <Collapsible alwaysOpen title="快捷操作" icon={<Keyboard className="w-3.5 h-3.5" />} keywords="quick prompt 快捷词 模板 shortcut 快捷键 鼠标 中键 侧键 mouse pynput">
         <QuickPromptsEditor />
         <GlobalShortcutsEditor />
+        <MouseTriggerSetting />
       </Collapsible>
       </>)}
 

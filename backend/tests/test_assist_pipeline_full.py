@@ -3,6 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 import sys
+import threading
+import time
 
 import pytest
 
@@ -98,6 +100,7 @@ def reset_pipeline_state(monkeypatch: pytest.MonkeyPatch):
     pipeline._pause_event.clear()
     pipeline._candidate_flush_event.clear()
     pipeline._flush_stop_event.clear()
+    pipeline._dispatch_timer_obj = None
     pipeline._candidate_whisper_preload_inflight.clear()
     _DeferredThread.started = []
     _DeferredTimer.started = []
@@ -255,9 +258,11 @@ def test_parallel_answers_commit_in_submit_order_when_workers_finish_out_of_orde
 
     session = get_session()
     assert [qa.question for qa in session.qa_pairs] == ["第一个问题", "第二个问题"]
+    # 主模型钉死之后，两个并发任务都落在同一个模型上（以前会分摊到两个）。
+    # 这里要验的是「完成顺序打乱后仍按提交顺序 commit」，不是模型分配。
     assert [qa.answer for qa in session.qa_pairs] == [
         "模型一:第一个问题",
-        "模型二:第二个问题",
+        "模型一:第二个问题",
     ]
     assert pipeline._next_commit_seq == 2
     assert pipeline._commit_buffer == {}
@@ -410,7 +415,9 @@ def test_late_asr_constraint_tail_updates_deferred_pending_task(monkeypatch: pyt
 
     assert pipeline.submit_answer_task(task)
     assert _DeferredThread.started == []
-    assert len(_DeferredTimer.started) == 1
+    # 进队时排一个定时器；派发检查发现「还没到时间」会再补一个兜底定时器
+    # （防止 Timer 提前醒来后没人重试 → 漏答），所以这里允许 ≥1。
+    assert len(_DeferredTimer.started) >= 1
 
     merged = pipeline._append_late_asr_constraint_tail(
         "不要结合项目",
@@ -925,3 +932,96 @@ def test_unpause_clears_invalid_candidate_audio_state(
         and event.get("reason") == expected_reason
         for event in broadcasts
     )
+
+
+def test_submit_answer_task_suppresses_asr_origin_after_stop(monkeypatch):
+    """停止后 daemon ASR 线程的组题提交必须被拦（幽灵答题防线）。"""
+    stopped = threading.Event()
+    stopped.set()
+    monkeypatch.setattr(pipeline, "_stop_event", stopped)
+    monkeypatch.setattr(pipeline, "_asr_submit_blocked", True)
+    picked = []
+    def _fake_pick(*a, **k):
+        picked.append(1)
+        return 0  # 非 None：表示有可用模型
+
+    monkeypatch.setattr(pipeline, "pick_model_index", _fake_pick)
+
+    asr_task = ("停止后的尾问", None, False, "conversation_mic", {"origin": "asr"})
+    assert pipeline.submit_answer_task(asr_task) is False
+    assert not picked  # 拦截发生在派发模型选择之前
+
+    manual_task = ("手动输入", None, True, "manual", {})
+    assert pipeline.submit_answer_task(manual_task) is True  # 非 ASR 来源不受影响
+    assert len(picked) == 1
+
+    live = threading.Event()  # 未停止：ASR 提交照常放行
+    monkeypatch.setattr(pipeline, "_stop_event", live)
+    monkeypatch.setattr(pipeline, "_asr_submit_blocked", False)
+    live_task = ("进行中的问题", None, False, "conversation_mic", {"origin": "asr"})
+    assert pipeline.submit_answer_task(live_task) is True
+    assert len(picked) == 2
+
+
+class _ManualTimer:
+    """可控定时器：验证「同一时刻只保留一个延后派发定时器」。"""
+
+    instances: list["_ManualTimer"] = []
+
+    def __init__(self, interval, function, args=None, kwargs=None):
+        self.interval = interval
+        self.function = function
+        self.alive = True
+        self.started = False
+        _ManualTimer.instances.append(self)
+
+    def start(self):
+        self.started = True
+
+    def is_alive(self):
+        return self.alive
+
+
+def test_schedule_dispatch_keeps_single_pending_timer(monkeypatch: pytest.MonkeyPatch):
+    """每题一个 Timer 会互相覆盖；只保留一个，且死掉的定时器要能被替换。"""
+    _ManualTimer.instances = []
+    monkeypatch.setattr(pipeline.threading, "Timer", _ManualTimer)
+    pipeline._dispatch_timer_obj = None
+
+    pipeline._schedule_dispatch(0.5)
+    pipeline._schedule_dispatch(0.5)
+
+    assert len(_ManualTimer.instances) == 1
+    assert _ManualTimer.instances[0].started is True
+
+    # 定时器已触发（不再 alive）→ 允许再排一个，不能永久卡住后续派发
+    _ManualTimer.instances[0].alive = False
+    pipeline._schedule_dispatch(0.5)
+    assert len(_ManualTimer.instances) == 2
+
+
+def test_try_dispatch_reschedules_when_task_not_yet_due(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """定时器提前醒/丢失时的兜底：claim 不到就按最早到期任务补一次，否则漏答。"""
+    from api.assist.scheduler import DispatchStep
+
+    recorded: list[float] = []
+    monkeypatch.setattr(pipeline, "_schedule_dispatch", recorded.append)
+    monkeypatch.setattr(pipeline, "claim_next_dispatch", lambda *a, **k: DispatchStep(claim=None))
+
+    due = time.monotonic() + 0.4
+    task = (
+        "Redis 的持久化方式有哪些？",
+        None,
+        True,
+        "manual_text",
+        {"origin": "manual", "dispatch_after_mono": due},
+    )
+    pipeline._pending.append((task, 0, pipeline._task_session_version))
+
+    pipeline._try_dispatch()
+
+    assert recorded, "还有未到派发时间的题时必须补一次定时器"
+    assert 0.35 <= recorded[0] <= 0.6
+    assert pipeline._pending, "补定时器不应丢掉任务"

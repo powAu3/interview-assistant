@@ -42,6 +42,40 @@ class ServerScreenQuestion(BaseModel):
     override_think_mode: Optional[bool] = None
 
 
+class JobDescriptionUpdate(BaseModel):
+    """本场岗位 JD：会话级临时数据，面试结束/清空即丢弃。"""
+
+    text: str = Field(default="", max_length=20000)
+
+
+@router.post("/jd")
+async def api_set_job_description(body: JobDescriptionUpdate):
+    session = get_session()
+    applied = session.set_job_description(body.text)
+    from api.realtime.ws import broadcast
+    # 多窗口（主窗口 + overlay）共享同一份会话状态，改动后同步一次
+    broadcast({"type": "job_description", "value": applied})
+    return {"ok": True, "length": len(applied), "truncated": len(applied) < len(body.text.strip())}
+
+
+@router.get("/jd/history")
+async def api_jd_history(limit: int = 10):
+    """本机用过的 JD（按最近使用倒序）。结束后 JD 本身清空，但留档可一键填回。"""
+    from services.storage import jd_history
+
+    return {"items": await run_in_threadpool(jd_history.list_jd, limit)}
+
+
+@router.delete("/jd/history/{entry_id}")
+async def api_delete_jd_history(entry_id: int):
+    from services.storage import jd_history
+
+    ok = await run_in_threadpool(jd_history.delete_jd, entry_id)
+    if not ok:
+        raise HTTPException(404, "JD 记录不存在")
+    return {"ok": True}
+
+
 @router.post("/start")
 async def api_start(body: dict):
     from .exam_test import is_exam_preflight_running

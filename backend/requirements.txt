@@ -19,6 +19,9 @@ qrcode>=7.4,<8.0
 mss>=9.0.0,<10.0
 Pillow>=10.0.0,<12.0
 opencc-python-reimplemented>=0.1.7,<1.0
+# 全局鼠标中键触发（设置-快捷操作-鼠标中键）：纯 Python + ctypes，Windows 无需编译。
+# 笔试客户端常吞键盘热键，鼠标钩子受影响小得多；缺失时会自动降级，不影响其它功能。
+pynput>=1.7.6,<2.0
 
 # --- Knowledge base (MVP, 必装) ---
 python-docx>=1.1.0,<2.0

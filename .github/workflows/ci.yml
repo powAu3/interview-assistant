@@ -1,3 +1,7 @@
+# 固定 24.04 而不是 ubuntu-latest：GitHub 已把 latest 漂到 26.04，
+# Playwright 1.58 不支持该发行版（装浏览器直接失败），而且新镜像里
+# 没有 PulseAudio 服务，sounddevice 在 import 阶段就抛 PortAudioError，
+# 22 个测试文件直接 collection error。等 Playwright 支持 26.04 再放开。
 name: CI
 
 on:
@@ -13,7 +17,7 @@ concurrency:
 jobs:
   # ── Detect what changed ─────────────────────────────────────
   changes:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       backend: ${{ steps.filter.outputs.backend }}
       frontend: ${{ steps.filter.outputs.frontend }}
@@ -44,7 +48,8 @@ jobs:
   backend:
     needs: changes
     if: needs.changes.outputs.backend == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: backend
@@ -76,14 +81,32 @@ jobs:
         run: python -m py_compile main.py api/assist/pipeline.py api/common/router.py
 
       - name: Run unit tests
+        # 跑整个 tests/ 目录：新增测试文件自动纳入门禁，不再依赖手写清单。
+        # 下面的排除项都是「环境限制」而不是业务失败，且只允许改本文件，
+        # 所以用 --ignore / --deselect 处理：
+        #  1) test_realistic_interview.py：手工压测脚本（无 test_* 函数），
+        #     import aiohttp（不在 requirements.txt），且需要 BASE_URL 指向
+        #     一个已启动的后端 → 真实网络/服务依赖，CI 无法满足。
+        #  2) stress_test_interview.py：同类手工压测脚本；按默认 python_files
+        #     规则本就不会被收集，显式 ignore 是为了防止将来改名后误跑。
+        #  3) test_start_launcher.py 的两个 desktop 启动用例：
+        #     - ...hides_console_when_ready 断言 subprocess.CREATE_NO_WINDOW，
+        #       该常量只在 Windows 存在，Linux 上直接 AttributeError；
+        #     - ...keeps_console_and_shows_log_on_failure 会走到
+        #       ensure_electron() → 真实执行 desktop/npm install 拉取 Electron
+        #       二进制（外网 + 大体积下载），CI 里既慢又不稳定。
         run: |
-          python -m pytest tests/test_api_contracts.py tests/test_wave1_backend_concurrency.py tests/test_session_integration.py tests/test_assist_asr_interrupt.py tests/test_preflight_real_audio.py tests/test_prompt_polish.py tests/test_bench_prompt.py tests/test_router_p0.py tests/test_pipeline_p0.py tests/test_resume_optimizer.py tests/test_stt_startup.py -q --tb=short
+          python -m pytest tests -q --tb=short \
+            --ignore=tests/test_realistic_interview.py \
+            --ignore=tests/stress_test_interview.py \
+            --deselect "tests/test_start_launcher.py::test_desktop_run_hides_console_when_ready" \
+            --deselect "tests/test_start_launcher.py::test_desktop_run_keeps_console_and_shows_log_on_failure"
 
   # ── Frontend ─────────────────────────────────────────────
   frontend:
     needs: changes
     if: needs.changes.outputs.frontend == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: frontend
@@ -123,7 +146,8 @@ jobs:
   desktop:
     needs: changes
     if: needs.changes.outputs.desktop == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: desktop
@@ -143,13 +167,18 @@ jobs:
         run: npm ci --ignore-scripts
 
       - name: Run desktop unit tests
-        run: node --test multiScreenBatch.test.js windowOptions.test.js shortcuts.test.js preload.test.js
+        # 用 glob 代替硬编码清单：childStdoutTriggers / overlayRaise /
+        # shortcutHealth 等新增 *.test.js 会自动纳入门禁。
+        # 这些用例只依赖 node:test / node:assert / node:stream 等内置模块；
+        # 唯一的外部依赖 electron 在 preload.test.js 里通过 require.cache
+        # 注入桩（npm ci --ignore-scripts 已保证包可解析），不会启动 GUI。
+        run: node --test *.test.js
 
   # ── Playwright E2E (mocked backend, no live API needed) ──
   e2e-playwright:
     needs: [changes, frontend]
     if: needs.changes.outputs.frontend == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: frontend
@@ -217,7 +246,7 @@ jobs:
   e2e-visual:
     needs: [changes, frontend]
     if: needs.changes.outputs.frontend == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: frontend
@@ -276,7 +305,7 @@ jobs:
       needs.backend.result != 'cancelled' &&
       needs.frontend.result != 'failure' &&
       needs.frontend.result != 'cancelled'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
@@ -329,7 +358,7 @@ jobs:
   ci-gate:
     needs: [backend, frontend, desktop, e2e-playwright, e2e-smoke, e2e-visual]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Check all required jobs succeeded or were skipped
         run: |

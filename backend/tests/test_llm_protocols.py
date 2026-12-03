@@ -334,3 +334,148 @@ def test_post_chat_stream_retries_bearer_variant_on_401():
     assert "x-api-key" in seen_headers[0] and "Authorization" not in seen_headers[0]
     assert "Authorization" in seen_headers[1] and "x-api-key" not in seen_headers[1]
     assert any(c.choices and c.choices[0].delta.content == "ok" for c in chunks)
+
+
+# ---------------------------------------------------------------------------
+# 连接预热：首题 7 秒冷启动
+# ---------------------------------------------------------------------------
+
+def _fake_model(**overrides):
+    from types import SimpleNamespace
+
+    base = dict(
+        name="ds",
+        model="deepseek-chat",
+        api_base_url="https://api.deepseek.com/v1",
+        api_key="sk-test",
+        api_type="openai",
+        supports_vision=False,
+        supports_think=False,
+        enabled=True,
+    )
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def test_warmup_triggers_real_generation(monkeypatch):
+    """预热必须触发一次**真实生成**，不能只发 max_tokens=1。
+
+    11-20 实测：max_tokens=1 的预热不会让服务端离开冷态，紧接着的第一个
+    真实请求仍要 4.2s 首 token；改成 32 token 的真实生成后，预热自身吃掉
+    5.7s 冷启动，下一个请求首 token 降到 0.5~0.9s。
+    """
+    from services.llm import streaming
+
+    captured: dict = {}
+
+    def _fake_post(base_url, api_type, api_key, payload, *, timeout=(10, 90)):
+        captured.update(
+            {"base_url": base_url, "api_type": api_type, "payload": payload, "timeout": timeout}
+        )
+        yield object()  # 只吐一个 chunk 就够判断「连通且首包已到」
+
+    monkeypatch.setattr(streaming, "post_chat_stream", _fake_post)
+    monkeypatch.setattr(
+        streaming,
+        "get_config",
+        lambda: type("C", (), {"get_active_model": staticmethod(lambda: _fake_model())})(),
+    )
+
+    elapsed = streaming.warmup_llm_connection()
+
+    assert elapsed >= 0
+    assert captured["payload"]["max_tokens"] == 32
+    assert captured["payload"]["stream"] is True
+    assert captured["payload"]["messages"] == [
+        {"role": "user", "content": "[当前题面]\n预热"}
+    ]
+
+
+def test_warmup_with_system_prompt_sends_it_verbatim(monkeypatch):
+    """开录那一发必须带真实系统提示：只加 max_tokens 不传提示，服务端仍冷。
+
+    11-20 实测：无提示 + 32 token → 下一题首 token 4.0s；带真实提示 + 16 token
+    → 下一题 0.78s。冷启动成本跟着「真实上下文的生成」走。
+    """
+    from services.llm import streaming
+
+    captured: dict = {}
+
+    def _fake_post(_base_url, _api_type, _api_key, payload, *, timeout=(10, 90)):
+        captured.update(payload)
+        yield object()
+
+    monkeypatch.setattr(streaming, "post_chat_stream", _fake_post)
+    monkeypatch.setattr(
+        streaming,
+        "get_config",
+        lambda: type("C", (), {"get_active_model": staticmethod(lambda: _fake_model())})(),
+    )
+
+    assert streaming.warmup_llm_connection(system_prompt="SYS-PROMPT") >= 0
+    assert captured["messages"][0] == {"role": "system", "content": "SYS-PROMPT"}
+    assert captured["messages"][-1]["role"] == "user"
+
+
+def test_warmup_drains_stream_so_connection_returns_to_pool(monkeypatch):
+    """预热必须把流读到自然结束：拿到首包就 break 会让 requests 半读关连接。
+
+    post_chat_stream 里是 `with _http.post(..., stream=True)`，生成器提前关闭时
+    响应体没读完，urllib3 无法把 socket 还给连接池 —— 预热就只剩「服务端热了」，
+    下一个真实请求照样重新 TCP+TLS 握手。
+    """
+    from services.llm import streaming
+
+    consumed: list[int] = []
+
+    def _fake_post(*_a, **_k):
+        for i in range(4):
+            consumed.append(i)
+            yield object()
+
+    monkeypatch.setattr(streaming, "post_chat_stream", _fake_post)
+    monkeypatch.setattr(
+        streaming,
+        "get_config",
+        lambda: type("C", (), {"get_active_model": staticmethod(lambda: _fake_model())})(),
+    )
+
+    assert streaming.warmup_llm_connection() >= 0
+    assert consumed == [0, 1, 2, 3], "读完整条流，连接才会回到池里"
+
+
+def test_warmup_skips_when_api_key_missing(monkeypatch):
+    """没配 key 时不该发请求（开录那刻不能因为占位 key 打一堆失败日志）。"""
+    from services.llm import streaming
+
+    called: list = []
+    monkeypatch.setattr(
+        streaming, "post_chat_stream", lambda *a, **k: called.append(1) or iter(())
+    )
+    monkeypatch.setattr(
+        streaming,
+        "get_config",
+        lambda: type(
+            "C", (), {"get_active_model": staticmethod(lambda: _fake_model(api_key="sk-your-api-key-here"))}
+        )(),
+    )
+
+    assert streaming.warmup_llm_connection() == -1.0
+    assert called == []
+
+
+def test_warmup_failure_is_silent(monkeypatch):
+    """上游报错只是不走运，绝不能让开录流程炸掉。"""
+    from services.llm import streaming
+
+    def _boom(*a, **k):
+        raise RuntimeError("network down")
+
+    monkeypatch.setattr(streaming, "post_chat_stream", _boom)
+    monkeypatch.setattr(
+        streaming,
+        "get_config",
+        lambda: type("C", (), {"get_active_model": staticmethod(lambda: _fake_model())})(),
+    )
+
+    assert streaming.warmup_llm_connection() == -1.0

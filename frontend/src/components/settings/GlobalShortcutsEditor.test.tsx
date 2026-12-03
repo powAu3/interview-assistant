@@ -95,4 +95,23 @@ describe('GlobalShortcutsEditor', () => {
 
     expect(await screen.findByRole('button', { name: '恢复默认快捷键' })).toBeEnabled()
   })
+
+  it('stays visible with an explanation when the desktop bridge is missing', async () => {
+    // 旧实现是 return null —— 用户在浏览器预览里会以为「快捷键区域被删了」。
+    delete (window as any).electronAPI
+
+    render(<GlobalShortcutsEditor />)
+
+    expect(await screen.findByText('全局快捷键')).toBeInTheDocument()
+    expect(screen.getByText(/没有连上桌面端/)).toBeInTheDocument()
+    // 默认键位仍要可见，但不可点击录制
+    expect(screen.getByRole('button', { name: 'Ctrl+B' })).toBeDisabled()
+  })
+
+  it('lists the content protection toggle so users can find it in settings', async () => {
+    render(<GlobalShortcutsEditor />)
+
+    expect(await screen.findByText('屏幕共享隐身开关')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Ctrl+Shift+S' })).toBeInTheDocument()
+  })
 })

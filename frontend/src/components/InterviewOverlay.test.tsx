@@ -10,6 +10,9 @@ const apiMock = vi.hoisted(() => ({
   askFromServerScreen: vi.fn(),
   cancelAsk: vi.fn(),
   clear: vi.fn(),
+  setJobDescription: vi.fn(),
+  jdHistory: vi.fn(),
+  jdHistoryDelete: vi.fn(),
 }))
 const useInterviewWSMock = vi.hoisted(() => vi.fn())
 
@@ -37,6 +40,10 @@ beforeEach(() => {
   apiMock.askFromServerScreen.mockReset()
   apiMock.cancelAsk.mockReset()
   apiMock.clear.mockReset()
+  apiMock.setJobDescription.mockReset()
+  apiMock.setJobDescription.mockResolvedValue({ ok: true, length: 0, truncated: false })
+  apiMock.jdHistory.mockReset()
+  apiMock.jdHistory.mockResolvedValue({ items: [] })
   useInterviewWSMock.mockReset()
   apiMock.getConfig.mockResolvedValue({ written_exam_mode: false })
   apiMock.askFromServerScreen.mockResolvedValue({ ok: true })
@@ -343,7 +350,7 @@ describe('InterviewOverlay', () => {
       render(<InterviewOverlay />)
 
       await waitFor(() => {
-        expect(resizeOverlayWindow).toHaveBeenCalledWith({ width: 264, height: 132 })
+        expect(resizeOverlayWindow).toHaveBeenCalledWith(expect.objectContaining({ width: 264, height: 132 }))
       })
       expect(document.querySelector('.ov-root--prompt')).toBeInTheDocument()
     } finally {
@@ -368,7 +375,7 @@ describe('InterviewOverlay', () => {
 
       await waitFor(() => {
         // 高度取内容 .ov-answer-stack(80) + 14，不再被滚动容器钳制
-        expect(resizeOverlayWindow).toHaveBeenCalledWith({ width: 264, height: 94 })
+        expect(resizeOverlayWindow).toHaveBeenCalledWith(expect.objectContaining({ width: 264, height: 94 }))
       })
     } finally {
       scrollHeightSpy.mockRestore()
@@ -396,7 +403,7 @@ describe('InterviewOverlay', () => {
       render(<InterviewOverlay />)
 
       await waitFor(() => {
-        expect(resizeOverlayWindow).toHaveBeenCalledWith({ width: 264, height: 132 })
+        expect(resizeOverlayWindow).toHaveBeenCalledWith(expect.objectContaining({ width: 264, height: 132 }))
       })
     } finally {
       scrollHeightSpy.mockRestore()
@@ -417,7 +424,7 @@ describe('InterviewOverlay', () => {
       render(<InterviewOverlay />)
 
       await waitFor(() => {
-        expect(resizeOverlayWindow).toHaveBeenCalledWith({ width: 820, height: 132 })
+        expect(resizeOverlayWindow).toHaveBeenCalledWith(expect.objectContaining({ width: 820, height: 132 }))
       })
     } finally {
       scrollHeightSpy.mockRestore()
@@ -468,7 +475,7 @@ describe('InterviewOverlay', () => {
       render(<InterviewOverlay />)
 
       await waitFor(() => {
-        expect(resizeOverlayWindow).toHaveBeenCalledWith({ width: 700, height: 132 })
+        expect(resizeOverlayWindow).toHaveBeenCalledWith(expect.objectContaining({ width: 700, height: 132 }))
       })
       expect(document.querySelector('.ov-shell--nobg')).toHaveStyle({ '--ov-prompt-max-width': '680px' })
     } finally {
@@ -1062,5 +1069,49 @@ describe('InterviewOverlay', () => {
       shortcutsListener?.({ askFromServerScreen: { key: 'CommandOrControl+Shift+6' } })
     })
     expect(await screen.findByText((text, element) => element?.tagName.toLowerCase() === 'kbd' && /6$/.test(text))).toBeInTheDocument()
+  })
+
+  it('scrolls the prompt overlay with the wheel without needing a click first', async () => {
+    // focusable:false 的置顶浮窗里，Chromium 有时不把滚轮交给滚动容器
+    // （表现为"悬浮着滚不动，点一下才能滚"）。组件在下一帧兜底自己滚。
+    useUiPrefsStore.setState({ interviewOverlayMode: 'prompt', interviewOverlayShowBg: false })
+    localStorage.setItem('ia_overlay_mode', 'prompt')
+    localStorage.setItem('ia_overlay_show_bg', '0')
+    render(<InterviewOverlay />)
+
+    const scroller = document.querySelector('.ov-answer') as HTMLDivElement
+    Object.defineProperty(scroller, 'scrollHeight', { value: 1000, configurable: true })
+    Object.defineProperty(scroller, 'clientHeight', { value: 200, configurable: true })
+    scroller.scrollTop = 100
+    const root = document.querySelector('.ov-root--prompt') as HTMLDivElement
+
+    await act(async () => {
+      fireEvent.wheel(root, { deltaY: 120 })
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(null)))
+    })
+
+    expect(scroller.scrollTop).toBe(220)
+  })
+
+  it('does not double-scroll when the browser already handled the wheel', async () => {
+    useUiPrefsStore.setState({ interviewOverlayMode: 'prompt', interviewOverlayShowBg: false })
+    localStorage.setItem('ia_overlay_mode', 'prompt')
+    localStorage.setItem('ia_overlay_show_bg', '0')
+    render(<InterviewOverlay />)
+
+    const scroller = document.querySelector('.ov-answer') as HTMLDivElement
+    Object.defineProperty(scroller, 'scrollHeight', { value: 1000, configurable: true })
+    Object.defineProperty(scroller, 'clientHeight', { value: 200, configurable: true })
+    scroller.scrollTop = 100
+    const root = document.querySelector('.ov-root--prompt') as HTMLDivElement
+
+    await act(async () => {
+      fireEvent.wheel(root, { deltaY: 120 })
+      // 模拟原生滚动已生效
+      scroller.scrollTop = 220
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(null)))
+    })
+
+    expect(scroller.scrollTop).toBe(220)
   })
 })

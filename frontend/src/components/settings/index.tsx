@@ -58,6 +58,9 @@ export default function SettingsDrawer() {
     if (dirtyExplicitCountRef.current > 0 && !window.confirm('有未保存更改，关闭后会丢失。')) {
       return false
     }
+    // 关闭即清空搜索：否则下次打开还停在过滤态，甚至整个抽屉只剩一行命中，
+    // 看起来像设置项丢了
+    setSearchQuery('')
     toggleSettings()
     return true
   }, [toggleSettings])
@@ -67,6 +70,8 @@ export default function SettingsDrawer() {
     if (dirtyExplicitCountRef.current > 0 && !window.confirm('有未保存更改，切换后会丢失。')) {
       return
     }
+    // 搜索词不跨 Tab：带着「截图」切到热词页会因为零命中显示空白
+    setSearchQuery('')
     setSettingsDrawerTab(tab)
   }, [setSettingsDrawerTab, settingsDrawerTab])
 

@@ -1,10 +1,12 @@
 import asyncio
 import logging
 import os
+import re
 import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
@@ -33,6 +35,12 @@ _log = get_logger("app.main")
 # H5: 扩大广播队列容量，避免 LLM 流式输出被截断
 _BQ_SIZE = env_int("IA_BROADCAST_QUEUE_SIZE", 2000, minimum=1)
 
+#: 关闭标记：mouse_trigger 的 init 线程看到它就把刚装上的钩子收回去，
+#: 避免「stop() 先跑完、init 线程随后才赋值 _listener」导致钩子残留到进程退出。
+_shutting_down = threading.Event()
+#: init 线程句柄，shutdown 时限时 join，确认它不会再装钩子
+_mouse_init_thread = None
+
 FRONTEND_DIR = os.environ.get("IA_FRONTEND_DIR") or os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")
 
 
@@ -56,9 +64,38 @@ class _SuppressStealthScreenAccessLog(logging.Filter):
         return "ask-from-server-screen" not in msg
 
 
+#: access log 里需要脱敏的 query 参数：`?t=<token>` / `?token=<token>` 是扫码进来的
+#: 携带访问令牌的临时链接，原样写入终端与日志文件（IA_LOG_DIR）等于把令牌落盘。
+_REDACT_QUERY_PATTERN = re.compile(r"(?i)\b(t|token)=[^&\s\"']*")
+
+
+class _RedactTokenQuery(logging.Filter):
+    """把 access log 里的 `t=<token>` / `token=<token>` 脱敏成 `t=***`。
+
+    只改渲染后的消息文本（args 置空），其余部分（客户端地址、路径、状态码）保持原样。
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return True
+        redacted = _REDACT_QUERY_PATTERN.sub(lambda m: f"{m.group(1)}=***", msg)
+        if redacted != msg:
+            # 直接替换 msg 并清空 args：否则 %s 会把原始 token 再插回去
+            record.msg = redacted
+            record.args = ()
+        return True
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _mouse_init_thread
+
     logging.getLogger("uvicorn.access").addFilter(_SuppressStealthScreenAccessLog())
+    # access log 落盘前先脱敏 token（?t= / ?token=）
+    logging.getLogger("uvicorn.access").addFilter(_RedactTokenQuery())
+    _shutting_down.clear()
 
     token = init_auth()
     if is_auth_disabled():
@@ -68,6 +105,15 @@ async def lifespan(app: FastAPI):
             "AUTH ready (loopback bypass; LAN clients must include token; len=%d)",
             len(token),
         )
+
+    try:
+        from services.storage.resume_history import ensure_active_resume_loaded
+
+        loaded = ensure_active_resume_loaded()
+        if loaded:
+            _log.info("RESUME restored from history: chars=%d", len(loaded))
+    except Exception as e:
+        _log.warning("RESUME restore failed: %s", e)
 
     cfg = get_config()
     models_summary = ", ".join(
@@ -89,6 +135,25 @@ async def lifespan(app: FastAPI):
     # saved FunASR selection on every launch (AutoModel reuses its disk cache).
     if os.environ.get("IA_STT_LAZY_START") != "1" or cfg.whisper_preload or cfg.stt_provider == "funasr":
         threading.Thread(target=_preload_stt, daemon=True).start()
+    # 鼠标中键触发（可选）：pynput 的导入在钩子启动线程里做，不拖慢启动
+    _mouse_init_thread = threading.Thread(
+        target=_init_mouse_trigger, daemon=True, name="mouse-trigger-init"
+    )
+    _mouse_init_thread.start()
+    # 前台窗口观察（只读）：切到置顶/全屏窗口时让前端补一次置顶，
+    # 取代常驻的 SetWindowPos 心跳（后者会持续扰动系统 Z 序）
+    try:
+        from services import overlay_guard
+
+        status = overlay_guard.start()
+        # start() 不抛异常，只返回 status：非 Windows 或 user32 加载失败时
+        # available=False，不在这里说明原因的话只能看到「补置顶不生效」而无从排查
+        if not status.get("available"):
+            _log.warning(
+                "OVERLAY guard unavailable: %s", status.get("reason") or "unknown reason"
+            )
+    except Exception as e:
+        _log.debug("overlay guard unavailable: %s", e)
     assist.preload_candidate_asr_if_enabled()
     try:
         from services.storage.resume_history import restore_active_resume
@@ -98,10 +163,109 @@ async def lifespan(app: FastAPI):
         _log.debug("Resume auto-restore skipped: %s", e)
     yield
     _log.info("SHUTDOWN cleaning up")
+    # 先置关闭标记：init 线程可能还在 pynput 导入里，看到标记后会自己回收钩子
+    _shutting_down.set()
     assist.stop_interview_loop()
     assist.shutdown_background_workers()
+    await _stop_mouse_trigger()
+    try:
+        from services import overlay_guard
+
+        overlay_guard.stop()
+    except Exception:
+        pass
     dispatch_task.cancel()
     heartbeat_task.cancel()
+    # 只 cancel 不 await，任务可能还在 while True 里跑；等它们真正退出再关事件循环
+    await asyncio.gather(dispatch_task, heartbeat_task, return_exceptions=True)
+    # 断开广播入口：_preload_stt 是 daemon 线程，事件循环关闭后再 broadcast 会在
+    # call_soon_threadsafe 上抛 "Event loop is closed"；置空后广播直接丢弃
+    ws._loop = None
+    ws._msg_queue = None
+    # 主动发 close 帧给已连接的客户端，而不是让 TCP 连接被硬断。
+    # 单个连接加超时：客户端不读数据时 close 会卡在发送队列上，不能让退出流程被拖死。
+    clients = list(ws.ws_clients)
+    ws.ws_clients.clear()
+    if clients:
+        await asyncio.gather(
+            *(
+                asyncio.wait_for(client.close(code=1001), timeout=1.0)  # 1001 = going away
+                for client in clients
+            ),
+            return_exceptions=True,
+        )
+    # 清掉队列里没发出去的消息：dispatcher 已取消，这些消息不会再被消费
+    while not queue.empty():
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+
+
+def _init_mouse_trigger():
+    try:
+        from services import mouse_trigger
+
+        status = mouse_trigger.apply_config(get_config())
+        if status.get("running"):
+            _log.info(
+                "MOUSE trigger ready action=%s button=%s",
+                status.get("action"), status.get("button"),
+            )
+        elif getattr(get_config(), "mouse_trigger_enabled", False):
+            _log.warning("MOUSE trigger enabled but not running: %s", status.get("reason") or "unknown")
+        # 与 shutdown 的竞态兜底：shutdown 里的 stop() 可能早于这次赋值跑完，
+        # 此时必须自己回收，否则钩子会残留到进程退出
+        if _shutting_down.is_set():
+            if status.get("running"):
+                _log.info("MOUSE trigger released after shutdown raced with init")
+            mouse_trigger.stop()
+    except Exception as e:
+        _log.debug("MOUSE trigger init skipped: %s", e)
+
+
+async def _stop_mouse_trigger():
+    """停鼠标钩子，并处理与 init 线程的竞态。
+
+    顺序 stop → join(init) → stop：init 线程可能在第一次 stop 之后才把
+    ``_listener`` 赋值上去，所以要等它收尾后补停一次。
+    stop / join 都走线程池——init 线程可能正持锁做 pynput 导入（macOS 授权弹窗
+    能卡数秒），在事件循环线程里同步等会卡住整个 shutdown。
+    """
+    try:
+        from services import mouse_trigger
+    except Exception as e:
+        _log.debug("MOUSE trigger stop skipped: %s", e)
+        return
+    try:
+        await run_in_threadpool(mouse_trigger.stop)
+    except Exception as e:
+        _log.debug("MOUSE trigger stop failed: %s", e)
+    init_thread = _mouse_init_thread
+    join = getattr(init_thread, "join", None)
+    is_alive = getattr(init_thread, "is_alive", None)
+    if callable(join) and callable(is_alive) and is_alive():
+        # 限时 1s：可选能力不值得拖死退出流程
+        await run_in_threadpool(join, 1.0)
+    try:
+        await run_in_threadpool(mouse_trigger.stop)
+    except Exception as e:
+        _log.debug("MOUSE trigger stop retry failed: %s", e)
+
+
+def _broadcast_safe(data: dict) -> None:
+    """STT 预加载线程专用广播。
+
+    ``_preload_stt`` 是 daemon，可能在事件循环关闭后才回写状态；那之后
+    ``broadcast`` 会走 ``call_soon_threadsafe`` 抛 RuntimeError，这里统一挡掉。
+    """
+    if ws._loop is None:
+        return
+    try:
+        ws.broadcast(data)
+    except RuntimeError:
+        # 判断与调用之间 loop 恰好关闭，丢弃即可
+        pass
 
 
 def _preload_stt():
@@ -111,14 +275,14 @@ def _preload_stt():
         _log.info("STT preload start provider=%s", cfg.stt_provider)
         is_remote = cfg.stt_provider in ("doubao", "generic")
         if not is_remote:
-            ws.broadcast({"type": "stt_status", "loaded": False, "loading": True, "provider": cfg.stt_provider})
+            _broadcast_safe({"type": "stt_status", "loaded": False, "loading": True, "provider": cfg.stt_provider})
         engine.load_model()
         loaded = bool(engine.is_loaded) if not is_remote else True
         _log.info("STT preload done provider=%s loaded=%s", cfg.stt_provider, loaded)
-        ws.broadcast({"type": "stt_status", "loaded": loaded, "loading": False, "provider": cfg.stt_provider})
+        _broadcast_safe({"type": "stt_status", "loaded": loaded, "loading": False, "provider": cfg.stt_provider})
     except Exception as e:
         _log.error("STT preload failed: %s", e, exc_info=True)
-        ws.broadcast({"type": "stt_status", "loaded": False, "loading": False, "provider": get_config().stt_provider, "error": str(e)})
+        _broadcast_safe({"type": "stt_status", "loaded": False, "loading": False, "provider": get_config().stt_provider, "error": str(e)})
     try:
         from services.stt.factory import preload_whisper_fallback
         preload_whisper_fallback()

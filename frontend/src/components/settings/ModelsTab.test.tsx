@@ -743,3 +743,58 @@ describe('ModelsTab state sync', () => {
     expect(screen.queryByText('有未保存更改')).not.toBeInTheDocument()
   })
 })
+
+describe('ModelsTab 零模型时不得覆盖生成参数', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    Element.prototype.scrollIntoView = vi.fn()
+    // 一个模型都没配：旧实现在这条路径上永远不把 config 同步进表单，
+    // 表单停在 0.5/4096，点保存就把后端真实值盖掉
+    apiMock.getModelsFull.mockResolvedValue({ models: [] })
+    apiMock.getModelsHealth.mockResolvedValue({ health: {} })
+    apiMock.updateConfig.mockResolvedValue({ ok: true })
+    apiMock.getConfig.mockResolvedValue({
+      models: [],
+      active_model: 0,
+      max_parallel_answers: 1,
+      temperature: 0.9,
+      max_tokens: 2048,
+      think_mode: false,
+      think_effort: 'off',
+    })
+
+    useInterviewStore.setState({
+      config: {
+        models: [],
+        active_model: 0,
+        model_name: '',
+        temperature: 0.9,
+        max_tokens: 2048,
+        think_mode: false,
+        think_effort: 'off',
+        max_parallel_answers: 1,
+      },
+      modelHealth: {},
+      modelHealthDetail: {},
+      modelHealthLatency: {},
+      toastMessage: null,
+    } as any)
+  })
+
+  it('表单跟随 config，保存写回真实值而不是内置默认值', async () => {
+    render(<ModelsTab />)
+
+    await screen.findByText('保存生成参数')
+    expect(screen.getByDisplayValue('0.9')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('2048')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByText('保存生成参数'))
+
+    await waitFor(() => {
+      expect(apiMock.updateConfig).toHaveBeenCalled()
+    })
+    expect(apiMock.updateConfig.mock.calls[0][0]).toEqual(
+      expect.objectContaining({ temperature: 0.9, max_tokens: 2048 }),
+    )
+  })
+})

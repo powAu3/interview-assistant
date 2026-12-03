@@ -3,6 +3,7 @@
 import threading
 import json
 import re
+import time
 from types import SimpleNamespace
 from openai import OpenAI
 import openai
@@ -147,6 +148,105 @@ def get_client_for_model(model_cfg) -> OpenAI:
             )
             _client_cache[key] = client
         return client
+
+
+def warmup_llm_connection(
+    timeout: float = 15.0,
+    max_tokens: int = 32,
+    system_prompt: Optional[str] = None,
+) -> float:
+    """预热答题模型连接：DNS + TCP + TLS + 一次真实生成。
+
+    11-18 上午首题 first_token=7094ms 而 prompt 只有 7 个 token —— 全是建连和
+    服务端冷启动成本；同一场暖过来之后稳定在 ~800ms。开录时后台打一发
+    请求，把连接池和服务端都暖起来。失败静默，不影响主链路。
+
+    两个参数都是 11-20 实测调出来的，缺一不可：
+    - `max_tokens` 必须够触发一次**真实生成**（默认 32），不能是 1。实测
+      max_tokens=1 的预热不会让服务端离开冷态，紧接着的第一个真实请求
+      首 token 仍是 4.2s；32 token 的真实生成让预热自己吃掉 5.7s 冷启动，
+      下一题首 token 降到 0.4~0.9s。
+    - `system_prompt` 传真实系统提示（开录那一发传 build_system_prompt()）。
+      只加大 max_tokens 不传提示时，下一题仍要 4.0s——冷启动成本跟着
+      「真实上下文的生成」走，不是跟着 token 数走。传空则退化成纯保活
+      探测（段入队那一发就用这种，省 prompt 钱也不和答题抢引擎）。
+
+    返回首个 chunk 的耗时（秒）；模型不可用或失败返回 -1。
+    """
+    started = time.monotonic()
+    try:
+        model_cfg = get_config().get_active_model()
+    except Exception:  # noqa: BLE001 — 预热失败绝不影响开录
+        return -1.0
+    api_key = str(getattr(model_cfg, "api_key", "") or "")
+    if not api_key or api_key == "sk-your-api-key-here":
+        return -1.0
+    api_type = get_api_type(model_cfg)
+    warm_messages: list[dict] = []
+    if system_prompt:
+        warm_messages.append({"role": "system", "content": system_prompt})
+    warm_messages.append({"role": "user", "content": "[当前题面]\n预热"})
+    payload = build_chat_payload(
+        api_type,
+        model_cfg.model,
+        warm_messages,
+        temperature=0.0,
+        max_tokens=max(1, int(max_tokens)),
+        stream=True,
+        think_params=None,
+    )
+    stream = None
+    drained = 0
+    first_chunk_sec = -1.0
+    try:
+        stream = post_chat_stream(
+            model_cfg.api_base_url,
+            api_type,
+            api_key,
+            payload,
+            timeout=(3.0, timeout),
+        )
+        # 必须把流读到自然结束，不能拿到首包就 break：post_chat_stream 内部是
+        # `with _http.post(..., stream=True)`，生成器提前关闭时响应体没读完，
+        # requests/urllib3 会把这条连接直接断掉而不是还给连接池。
+        # 注意适用范围：只有走裸 HTTP 的协议（anthropic / responses / SDK 降级）
+        # 才和 post_chat_stream 共用连接池；openai 协议的答题走 OpenAI SDK 的
+        # httpx 池（且 keepalive_expiry 仅 5s，题间隔 20~60s 早断了），所以对
+        # live 的 ds 模型，预热的净收益是 **DNS + 服务端冷启动**，不含连接复用。
+        # drain_deadline 只在上层循环里、收到 chunk 之后才检查——首包之前的阻塞
+        # 由 socket read timeout（timeout 参数，15s）兜底，不是这条 5s 线。
+        drain_deadline = started + min(5.0, timeout)
+        for _chunk in stream:
+            if drained == 0:
+                first_chunk_sec = time.monotonic() - started
+            drained += 1
+            if time.monotonic() > drain_deadline:
+                break
+        if not drained:
+            return -1.0
+    except Exception as e:  # noqa: BLE001
+        _log.info("LLM_WARMUP_FAIL model=%s err=%s", getattr(model_cfg, "name", "?"), e)
+        return -1.0
+    finally:
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+    total_sec = time.monotonic() - started
+    _log.info(
+        "LLM_WARMUP ok model=%s first_chunk=%.0fms drain=%.0fms chunks=%d truncated=%s",
+        getattr(model_cfg, "name", "?"),
+        max(0.0, first_chunk_sec) * 1000,
+        total_sec * 1000,
+        drained,
+        # truncated=True 表示我们是主动截断的（连接多半已被丢弃，别指望复用）；
+        # false 说明读到了自然结束，连接确实还回了池
+        str(time.monotonic() > drain_deadline + 0.05),
+    )
+    if first_chunk_sec < 0:
+        return total_sec
+    return first_chunk_sec
 
 
 def has_vision_model() -> bool:
@@ -605,6 +705,11 @@ def _try_stream_with_model(model_cfg, full_messages, cfg):
             messages=full_messages,
             temperature=cfg.temperature,
             stream=True,
+            # SDK 默认 read timeout 是 600s：上游挂住不吐 chunk（网关半死、
+            # 代理吞流）时，abort_check 只在 chunk 之间检查，卡住的流既不会
+            # 超时也不会被中止打断，单个 worker 能占槽 10 分钟。live 只有
+            # max_parallel_answers=3 个槽，两题卡住就全线排队。
+            timeout=openai.Timeout(connect=10.0, read=90.0, write=30.0, pool=10.0),
             **token_kwargs,
             **extra_kwargs,
         )

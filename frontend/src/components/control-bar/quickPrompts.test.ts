@@ -33,6 +33,13 @@ describe('quickPrompts', () => {
     expect(getQuickPrompts()).toEqual(DEFAULT_QUICK_PROMPTS)
   })
 
+  it('keeps a deliberately emptied list instead of restoring defaults', () => {
+    // 用户把自定义快捷词全删光：删除必须生效，不能下次打开又冒出默认 9 条
+    saveQuickPrompts([])
+
+    expect(getQuickPrompts()).toEqual([])
+  })
+
   it('saves a normalized unique prompt list', () => {
     saveQuickPrompts(['  举个例子  ', '举个例子', '', '更详细'])
 

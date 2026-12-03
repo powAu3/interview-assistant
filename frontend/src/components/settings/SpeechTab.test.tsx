@@ -261,6 +261,20 @@ describe('SpeechTab', () => {
     expect(await screen.findAllByText('已保存')).not.toHaveLength(0)
   })
 
+  it('refuses to save the default form while config has not loaded', async () => {
+    // 配置没拉到时 form 是 DEFAULT_SPEECH_FORM（stt_provider=whisper、
+    // silence_duration=1.2、max_speech=18）。整表 POST 会把这些默认值写成
+    // live 配置：豆包被换成 whisper、热词表清空、长问题被 18s 硬切。
+    useInterviewStore.setState({ config: null } as any)
+    render(<SpeechTab />)
+
+    fireEvent.click(screen.getByText('保存'))
+
+    expect(updateConfigAndRefresh).not.toHaveBeenCalled()
+    // toast 渲染在 App 层，这里直接断言 store 里的提示
+    expect(useInterviewStore.getState().toastMessage).toBe('配置还没加载完，请稍候再保存')
+  })
+
   it('ignores rapid duplicate speech saves while saving is pending', async () => {
     const save = createDeferred<{ ok: boolean }>()
     vi.mocked(updateConfigAndRefresh).mockReturnValueOnce(save.promise as any)
